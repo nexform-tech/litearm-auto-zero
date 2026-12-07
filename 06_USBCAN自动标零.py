@@ -1124,7 +1124,7 @@ def drive_to(bus, axis, q_des, rate, timeout=60.0):
                       kp=HOLD_GAIN[axis][0], kd=kd, tau=0.0)
 
         q = bus.q[axis]
-        if abs(q - q_des) < 0.01 and abs(qt - q_des) < 1e-3:
+        if abs(q - q_des) < VERIFY_TOL and abs(qt - q_des) < 1e-3:
             stable += 1
             if stable >= max(10, int(bus.hz * 0.4)):
                 return q
