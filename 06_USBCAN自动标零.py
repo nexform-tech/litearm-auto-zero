@@ -1300,14 +1300,21 @@ def run_axis(bus, axis, args):
 
 
 
-def _disable_with_prompt(bus, args, axis=0):
-    who = f"J{axis}" if axis else "机械臂"
-    if not args.yes:
+def _confirm_disable_prompt(bus, args, prompt):
+    """等待人工确认失能；GUI 下等待期间仍持续发保持帧。"""
+    if UI is not None and hasattr(UI, "finish_hold"):
+        UI.finish_hold(bus, prompt)
+    elif not args.yes:
         try:
-            ui_input(f"{who} 仍使能保持中。失能前请托住，"
-                  f"确认后回车失能：")
+            ui_input(prompt)
         except EOFError:
             pass
+
+
+def _disable_with_prompt(bus, args, axis=0):
+    who = f"J{axis}" if axis else "机械臂"
+    _confirm_disable_prompt(
+        bus, args, f"{who} 仍使能保持中。失能前请托住，确认后失能：")
     bus.disable_all()
     log("已失能。", "WARN")
 
@@ -1316,12 +1323,9 @@ def _finish_hold(bus, args):
     """流程正常结束：整臂仍使能持位，提示托住后失能。"""
     if bus is None or not bus.controlling:
         return
-    if not args.yes:
-        try:
-            ui_input("流程结束。整臂仍在使能持位；退出前请托住/支撑机械臂，"
-                  "回车失能：")
-        except EOFError:
-            pass
+    _confirm_disable_prompt(
+        bus, args,
+        "流程结束。整臂仍在使能持位；退出前请托住/支撑机械臂，确认后失能：")
     bus.disable_all()
     log("已失能整臂。", "WARN")
 

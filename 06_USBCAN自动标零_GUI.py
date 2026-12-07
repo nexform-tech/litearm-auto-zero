@@ -112,6 +112,24 @@ class QtUi:
             t_next = mod._tick(bus, t_next)
         return not box.get("cancel", False)
 
+    def finish_hold(self, bus, prompt):
+        """结束/异常时等待人工确认失能；等待期间持续发保持帧。"""
+        print(f"[UI] {prompt}", flush=True)
+        flag = threading.Event()
+        box = {}
+        self.win.sig_finish.emit(str(prompt), flag, box, bus)
+        t_next = time.monotonic()
+        while not flag.is_set():
+            mod.check_stop()
+            bus.poll(0)
+            for esc in bus.ids:
+                if bus.err.get(esc) == 1:
+                    hkp, hkd = mod.HOLD_GAIN[esc]
+                    bus.send_mit(esc, bus.hold_targets[esc], 0.0,
+                                 hkp, hkd, 0.0)
+            t_next = mod._tick(bus, t_next)
+        return True
+
 
 # ──────────────────────────────────────────────────────────────────────────
 # 工作线程：复用核心脚本的流程
@@ -441,6 +459,7 @@ class ManualZeroWorker(threading.Thread):
 class MainWindow(QtWidgets.QMainWindow):
     sig_input = pyqtSignal(str, object, object)
     sig_wait = pyqtSignal(str, object, object, object, int)
+    sig_finish = pyqtSignal(str, object, object, object)
     sig_done = pyqtSignal(int)
 
     def __init__(self, selftest=False):
@@ -464,6 +483,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_ui()
         self.sig_input.connect(self._on_input)
         self.sig_wait.connect(self._on_wait)
+        self.sig_finish.connect(self._on_finish)
         self.sig_done.connect(self._on_done)
 
         self._timer = QtCore.QTimer(self)
@@ -892,6 +912,33 @@ class MainWindow(QtWidgets.QMainWindow):
         dlg.exec_()
         if not flag.is_set():
             box["cancel"] = True
+            flag.set()
+
+    @pyqtSlot(str, object, object, object)
+    def _on_finish(self, prompt, flag, box, bus):
+        if self.selftest:
+            flag.set()
+            return
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("结束保持")
+        dlg.setMinimumWidth(560)
+        lay = QtWidgets.QVBoxLayout(dlg)
+        label = QtWidgets.QLabel(
+            prompt + "\n\n等待期间脚本会持续发送 MIT 保持帧。\n"
+                     "⚠ 失能后重力关节会下垂，请先托住/支撑。")
+        label.setWordWrap(True)
+        lay.addWidget(label)
+        btn = QtWidgets.QPushButton("失能整臂")
+        lay.addWidget(btn)
+
+        def done():
+            flag.set()
+            dlg.accept()
+
+        btn.clicked.connect(done)
+        dlg.rejected.connect(done)   # 关窗也视为确认失能
+        dlg.exec_()
+        if not flag.is_set():
             flag.set()
 
     # ── 日志 ──
