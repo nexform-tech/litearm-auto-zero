@@ -370,7 +370,31 @@ class MainWindow(QtWidgets.QMainWindow):
         self.edit_axes.setToolTip("输入轴顺序后按 Enter 回到主窗口；逗号分隔")
         self.edit_axes.returnPressed.connect(self.setFocus)
         row.addWidget(self.edit_axes, 1)
+        row.addWidget(QtWidgets.QLabel("速度："))
+        self.spin_v = QtWidgets.QDoubleSpinBox()
+        self.spin_v.setRange(0.02, 3.0)
+        self.spin_v.setSingleStep(0.02)
+        self.spin_v.setDecimals(2)
+        self.spin_v.setValue(0.3)
+        self.spin_v.setSuffix(" rad/s")
+        self.spin_v.setKeyboardTracking(False)
+        self.spin_v.lineEdit().returnPressed.connect(self.setFocus)
+        self.spin_v.setToolTip("输入后按 Enter 回到主窗口")
+        row.addWidget(self.spin_v)
         root.addLayout(row)
+
+        manual_row = QtWidgets.QHBoxLayout()
+        manual_row.addWidget(QtWidgets.QLabel("手动标定："))
+        self.manual_btns = []
+        for i in range(1, 8):
+            b = QtWidgets.QPushButton(f"J{i}")
+            b.setFocusPolicy(QtCore.Qt.NoFocus)
+            b.setToolTip(f"只失能 J{i}，人手推到目标位置后写零")
+            b.clicked.connect(lambda _=False, a=i: self._start_manual(a))
+            manual_row.addWidget(b)
+            self.manual_btns.append(b)
+        manual_row.addStretch(1)
+        root.addLayout(manual_row)
 
         self.table = QtWidgets.QTableWidget(7, 6)
         self.table.setHorizontalHeaderLabels(
@@ -439,7 +463,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _opts(self, manual_zero=0):
         return argparse.Namespace(
             hz=50.0,
-            v_seek=0.3,
+            v_seek=float(self.spin_v.value()),
             settle_s=1.0,
             seek_only=False,
             yes=False,
@@ -478,6 +502,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"{opts.hz:g}Hz，速度 {opts.v_seek:g} rad/s")
         self.worker = AutoWorker(self, port, axes, opts)
         self.worker.start()
+        self._set_controls_enabled(False)
         self.setFocus()
 
     def _start_manual(self, axis):
@@ -494,6 +519,7 @@ class MainWindow(QtWidgets.QMainWindow):
         mod.log(f"手动：串口 {port}，J{axis}")
         self.worker = ManualWorker(self, port, axis, opts)
         self.worker.start()
+        self._set_controls_enabled(False)
         self.setFocus()
 
     def _stop(self):
@@ -543,7 +569,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show(f"流程结束（返回码 {rc}）。"
                    f"按 [A] 重跑，[1]-[7] 手动，[Q] 退出。")
         mod.STOP.clear()
+        self._set_controls_enabled(True)
         self.setFocus()
+
+    def _set_controls_enabled(self, enabled):
+        for w in (self.btn_scan, self.btn_auto, self.edit_axes, self.spin_v,
+                  *self.manual_btns):
+            w.setEnabled(enabled)
 
     def _set_mode(self, mode, text):
         self.ui_mode = mode
