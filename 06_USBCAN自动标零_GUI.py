@@ -160,7 +160,7 @@ class Worker(threading.Thread):
             mod.log(f"{exc.__class__.__name__}: {exc}", "ERROR")
             if self.bus is not None and self.bus.controlling:
                 try:
-                    self.bus.disable_all()
+                    mod._disable_with_prompt(self.bus, self.opts)
                 except Exception:               # noqa: BLE001
                     pass
             rc = 2
@@ -265,7 +265,7 @@ class HomeWorker(threading.Thread):
             mod.log(f"{exc.__class__.__name__}: {exc}", "ERROR")
             if self.bus is not None and self.bus.controlling:
                 try:
-                    self.bus.disable_all()
+                    mod._disable_with_prompt(self.bus, self.opts)
                 except Exception:               # noqa: BLE001
                     pass
             rc = 2
@@ -391,7 +391,7 @@ class ManualZeroWorker(threading.Thread):
             mod.log(f"{exc.__class__.__name__}: {exc}", "ERROR")
             if self.bus is not None and self.bus.controlling:
                 try:
-                    self.bus.disable_all()
+                    mod._disable_with_prompt(self.bus, self.opts)
                 except Exception:               # noqa: BLE001
                     pass
             rc = 2

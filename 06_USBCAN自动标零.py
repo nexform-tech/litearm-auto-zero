@@ -1144,11 +1144,13 @@ def set_zero_and_save(bus, esc, timeout=8.0):
     保证其余轴一直使能持位、不动。返回 (alive, ack)。
     """
     link = bus.link
-    link.drain(0.1)
+    # 不能 drain(0.1)：其它轴 100ms 收不到保持帧会锁存 0xD
+    bus.poll(0)
+    link.frames.clear()
     for offset in MODE_OFFSETS:
         link.send(esc + offset, set_zero_frame())
-        bus.hold_except(esc, seconds=0.03)
-    bus.hold_except(esc, seconds=0.2)
+        bus.hold_except(esc, seconds=0.03, check=False)
+    bus.hold_except(esc, seconds=0.2, check=False)
 
     bus.save_acks.discard(esc)
     link.send(0x7FF, save_cmd(esc))
@@ -1286,12 +1288,13 @@ def run_axis(bus, axis, args):
         log(f"0xFE 后 J{axis} q = {shown:+.4f}（应 ≈0）", "OK" if ok else "WARN")
         return 0 if ok else 1
     finally:
-        # 正常完成时整臂保持使能交给下一轴/结束流程；只有异常/中断才兜底失能。
+        # 正常完成时整臂保持使能交给下一轴/结束流程；异常时继续保持，
+        # 等人工确认后再失能，不能直接掉臂。
         if sys.exc_info()[0] is not None and bus.controlling:
-            if sys.exc_info()[0] is KeyboardInterrupt and not args.yes:
+            log("流程异常，整臂仍在保持；确认安全后失能。", "WARN")
+            try:
                 _disable_with_prompt(bus, args, axis)
-            else:
-                log("异常退出，失能整臂（重力关节会下垂）——请支撑。", "WARN")
+            except Exception:                   # noqa: BLE001
                 try:
                     bus.disable_all()
                 except Exception:               # noqa: BLE001
@@ -1717,9 +1720,9 @@ def main() -> int:
         return 130
     except Exception as exc:                    # noqa: BLE001
         if bus is not None and bus.controlling:
-            log("异常退出，失能整臂（重力关节会下垂）——请支撑。", "WARN")
+            log("流程异常，整臂仍在保持；确认安全后失能。", "WARN")
             try:
-                bus.disable_all()
+                _disable_with_prompt(bus, args, 0)
             except Exception:                   # noqa: BLE001
                 pass
         return error(f"{exc.__class__.__name__}: {exc}")
