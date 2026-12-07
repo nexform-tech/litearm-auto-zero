@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import pyqtSignal, pyqtSlot
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -471,9 +471,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._timer.start(200)
 
         self._scan_ports(probe=False)
-        mod.log("GUI 就绪：选择 SLCAN 串口 → 设置参数 → 开始。", "INFO")
-        mod.log("提示：点「开始」直接以当前姿态使能并标定；"
-                "单轴手动调零点 J1–J7。", "INFO")
+        mod.log("就绪：按 [A] 自动标零全部 7 轴；"
+                "按 [1]-[7] 手动标零指定关节；按 [Q] 退出。", "INFO")
+        self.lbl_status.setText("就绪：按 A 自动 / 1-7 手动")
 
     # ── UI ──
     def _build_ui(self):
@@ -515,7 +515,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spin_v = QtWidgets.QDoubleSpinBox()
         self.spin_v.setRange(0.02, 3.0)
         self.spin_v.setSingleStep(0.02)
-        self.spin_v.setValue(0.12)
+        self.spin_v.setValue(0.3)
         grid.addWidget(self.spin_v, 1, 1)
         self.cb_seek = QtWidgets.QCheckBox("只寻位（不写零点）")
         self.cb_yes = QtWidgets.QCheckBox("自动模式（跳过人工确认）")
@@ -708,7 +708,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.worker = HomeWorker(self, port, opts)
         self.worker.start()
 
-    def _start_manual(self, axis, manual_selftest=False):
+    def _start_manual(self, axis, manual_selftest=False, confirm=True):
         if self.worker is not None and self.worker.is_alive():
             return
         port = self._current_port()
@@ -735,7 +735,7 @@ class MainWindow(QtWidgets.QMainWindow):
             manual_zero=axis,
             selftest_manual=manual_selftest,
         )
-        if not opts.yes:
+        if confirm and not opts.yes:
             ans = QtWidgets.QMessageBox.question(
                 self, "单轴手动调零",
                 f"将整臂使能并【只失能 J{axis}】（其余 6 轴保持）。\n\n"
@@ -880,6 +880,13 @@ class MainWindow(QtWidgets.QMainWindow):
         done.clicked.connect(lambda: (flag.set(), dlg.accept()))
         cancel.clicked.connect(
             lambda: (box.__setitem__("cancel", True), flag.set(), dlg.reject()))
+        # 手动标零键盘：同数字或 Enter 写零，Esc 放弃
+        QtWidgets.QShortcut(QtGui.QKeySequence(str(exclude)), dlg,
+                            activated=done.click)
+        QtWidgets.QShortcut(QtGui.QKeySequence("Return"), dlg,
+                            activated=done.click)
+        QtWidgets.QShortcut(QtGui.QKeySequence("Escape"), dlg,
+                            activated=cancel.click)
         row.addWidget(done)
         row.addWidget(cancel)
         dlg.exec_()
@@ -892,6 +899,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log.moveCursor(self.log.textCursor().End)
         self.log.insertPlainText(text)
         self.log.moveCursor(self.log.textCursor().End)
+
+    def keyPressEvent(self, event):
+        if event.isAutoRepeat():
+            return
+        if self.worker is not None and self.worker.is_alive():
+            super().keyPressEvent(event)
+            return
+        text = event.text().lower()
+        if text == "a":
+            self._start()
+        elif len(text) == 1 and text in "1234567":
+            self._start_manual(int(text), confirm=False)
+        elif text == "q":
+            self.close()
+        else:
+            super().keyPressEvent(event)
 
     def closeEvent(self, event):
         if self.worker is not None and self.worker.is_alive():

@@ -1274,7 +1274,8 @@ def run_axis(bus, axis, args):
             "OK")
 
         # 写零后该轴处于失能/自复位：用新零点（q≈0）作保持目标并重新使能
-        bus.hold_targets[axis] = bus.q.get(axis, 0.0)
+        # 零点已写入：目标是新零点 0，不是自复位期间下垂后的实测 q
+        bus.hold_targets[axis] = 0.0
         if not bus.enable_axis(axis):
             log(f"J{axis} 写零后重新使能失败（其余 6 轴仍在保持）。", "ERROR")
             return 2
@@ -1430,7 +1431,8 @@ def manual_zero_axis(bus, axis, args):
         "OK")
 
     # 回零保持：以新零点（q≈0）为保持目标重新使能该轴
-    bus.hold_targets[axis] = bus.q.get(axis, 0.0)
+    # 零点已写入：目标是新零点 0，不是自复位期间下垂后的实测 q
+    bus.hold_targets[axis] = 0.0
     if not bus.enable_axis(axis):
         log(f"J{axis} 设零后重新使能失败（其余轴仍在保持）。", "ERROR")
         return 2
@@ -1522,8 +1524,8 @@ def main() -> int:
                     help="覆盖所有轴的基础前馈力矩 Nm（默认按轴查表）")
     ap.add_argument("--backoff-deg", type=float, default=4.5,
                     help="单侧参考（J4）退让角，默认 4.5°（撞正向限位后往里收 4.5°）")
-    ap.add_argument("--v-seek", type=float, default=0.12,
-                    help="推进与回零速度 rad/s（默认 0.12，可到 3.0）")
+    ap.add_argument("--v-seek", type=float, default=0.3,
+                    help="推进与回零速度 rad/s（默认 0.3，可到 3.0）")
     ap.add_argument("--settle-s", type=float, default=1.0,
                     help="触限后稳定等待秒数再记录角度（默认 1.0；取最后 0.2s 平均）")
     ap.add_argument("--hz", type=float, default=50.0,
