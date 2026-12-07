@@ -437,7 +437,7 @@ class MainWindow(QtWidgets.QMainWindow):
             takeover=False,
             seek_kp=None,
             tau_seek=None,
-            backoff_deg=4.5,
+            backoff_deg=5.0,
             timeout=0.4,
             serial_baud=115200,
             bitrate="S8",

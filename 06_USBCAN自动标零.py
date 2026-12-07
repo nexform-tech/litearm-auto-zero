@@ -39,8 +39,8 @@ CANable / CANable2 / CH340-SLCAN 等；**不是 SocketCAN**）直接接机械臂
   3. `0xFE` + `0xAA` **不可逆**（覆盖电机 Flash 里的零点）。0xAA 会把电机
      RAM 里的全部参数一并固化，建议先断电重启机械臂再运行。
   4. 全程不得让固件/其他上位机同时动电机；串口不能被 slcand 占用。
-  5. J4 单侧参考：撞**正向**限位后往回退 `--backoff-deg`（默认 4.5°，即
-     原 2° 基础上再往内收 2.5°）作为 q=0。
+  5. J4 单侧参考：撞**正向**限位后往回退 `--backoff-deg`（默认 5°，即
+     原 2° 基础上再往内收 3°）作为 q=0。
   6. 电机坐标 = 关节坐标的前提：固件参数 direction=+1、zero_offset=0
      （见 litearm-stm32/User/litearm/params/defaults.c）。若现场改过方向/
      零偏，STOPS 名义挡块角需相应调整。
@@ -1529,8 +1529,8 @@ def main() -> int:
                     help="覆盖所有轴的触限帧 kp（默认按轴查表）")
     ap.add_argument("--tau-seek", type=float, default=None,
                     help="覆盖所有轴的基础前馈力矩 Nm（默认按轴查表）")
-    ap.add_argument("--backoff-deg", type=float, default=4.5,
-                    help="单侧参考（J4）退让角，默认 4.5°（撞正向限位后往里收 4.5°）")
+    ap.add_argument("--backoff-deg", type=float, default=5.0,
+                    help="单侧参考（J4）退让角，默认 5°（撞正向限位后往里收 5°）")
     ap.add_argument("--v-seek", type=float, default=0.3,
                     help="推进与回零速度 rad/s（默认 0.3，可到 3.0）")
     ap.add_argument("--settle-s", type=float, default=1.0,
