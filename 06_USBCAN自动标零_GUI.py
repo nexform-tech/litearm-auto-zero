@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import pyqtSignal, pyqtSlot
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -307,6 +307,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._manual_axis = None
         self.setWindowTitle("litearm 自动/手动标零")
         self.resize(980, 720)
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
 
         self._bridge = StreamBridge()
         self._bridge.text.connect(self.append_log)
@@ -329,7 +330,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._scan_ports()
         if port:
-            self.cb_port.setEditText(port)
+            idx = self.cb_port.findData(port)
+            if idx < 0:
+                self.cb_port.addItem(port, port)
+                idx = self.cb_port.count() - 1
+            self.cb_port.setCurrentIndex(idx)
+        self.setFocus()
         self.lbl_prompt.setText(
             "就绪：按 [A] 自动标零；按 [1]-[7] 手动标零；按 [Q] 退出。")
         mod.log("就绪：A 自动 / 1-7 手动 / Q 退出。", "INFO")
@@ -342,7 +348,8 @@ class MainWindow(QtWidgets.QMainWindow):
         top = QtWidgets.QHBoxLayout()
         top.addWidget(QtWidgets.QLabel("SLCAN 串口："))
         self.cb_port = QtWidgets.QComboBox()
-        self.cb_port.setEditable(True)
+        self.cb_port.setEditable(False)
+        self.cb_port.setFocusPolicy(QtCore.Qt.NoFocus)
         self.cb_port.setMinimumWidth(300)
         top.addWidget(self.cb_port, 2)
         self.btn_scan = QtWidgets.QPushButton("刷新")
@@ -356,7 +363,12 @@ class MainWindow(QtWidgets.QMainWindow):
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("轴顺序："))
         self.edit_axes = QtWidgets.QLineEdit("7,6,5,4,3,2,1")
-        self.edit_axes.setToolTip("从 J7 到 J1；逗号分隔")
+        self.edit_axes.setFocusPolicy(QtCore.Qt.ClickFocus)
+        self.edit_axes.setValidator(
+            QtGui.QRegExpValidator(QtCore.QRegExp(r"^[1-7,，\s]*$"),
+                                   self.edit_axes))
+        self.edit_axes.setToolTip("输入轴顺序后按 Enter 回到主窗口；逗号分隔")
+        self.edit_axes.returnPressed.connect(self.setFocus)
         row.addWidget(self.edit_axes, 1)
         root.addLayout(row)
 
@@ -402,7 +414,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ── 串口 / 参数 ──
     def _scan_ports(self):
-        cur = self.cb_port.currentText().strip()
+        cur = self.cb_port.currentData()
         self.cb_port.clear()
         for dev in mod.list_ports():
             self.cb_port.addItem(dev, dev)
@@ -410,15 +422,12 @@ class MainWindow(QtWidgets.QMainWindow):
             idx = self.cb_port.findData(cur)
             if idx >= 0:
                 self.cb_port.setCurrentIndex(idx)
-            else:
-                self.cb_port.setEditText(cur)
 
     def _current_port(self):
-        text = self.cb_port.currentText().strip()
-        if text:
-            return text.split()[0]
         data = self.cb_port.currentData()
-        return str(data) if data else ""
+        if data:
+            return str(data)
+        return self.cb_port.currentText().strip()
 
     def _parse_axes(self):
         text = self.edit_axes.text().replace("，", ",")
@@ -469,6 +478,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"{opts.hz:g}Hz，速度 {opts.v_seek:g} rad/s")
         self.worker = AutoWorker(self, port, axes, opts)
         self.worker.start()
+        self.setFocus()
 
     def _start_manual(self, axis):
         if self.worker is not None and self.worker.is_alive():
@@ -484,6 +494,7 @@ class MainWindow(QtWidgets.QMainWindow):
         mod.log(f"手动：串口 {port}，J{axis}")
         self.worker = ManualWorker(self, port, axis, opts)
         self.worker.start()
+        self.setFocus()
 
     def _stop(self):
         if self.ui_mode == "FINISH" and self._ev is not None:
@@ -532,6 +543,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show(f"流程结束（返回码 {rc}）。"
                    f"按 [A] 重跑，[1]-[7] 手动，[Q] 退出。")
         mod.STOP.clear()
+        self.setFocus()
 
     def _set_mode(self, mode, text):
         self.ui_mode = mode
