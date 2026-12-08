@@ -811,8 +811,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self._show("当前没有运行中的流程。")
 
     # ── 状态提示 ──
-    def _show(self, text):
+    def _show(self, text, color="#1a6fb5"):
         self.lbl_prompt.setText(text)
+        self.lbl_prompt.setStyleSheet(
+            f"font-size:16px; font-weight:bold; color:{color};")
 
     @pyqtSlot(int, object, object)
     def _on_manual(self, axis, ev, box):
@@ -876,8 +878,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._box = None
         self.home_axis = None
         self.jog_dir = 0
+        color = "#c82333" if rc not in (0, 130) else "#1e7e34"
         self._show(f"流程结束（返回码 {rc}）。"
-                   f"按 [A] 重跑，[1]-[7] 手动，[Q] 退出。")
+                   f"按 [A] 重跑，[1]-[7] 手动，[Q] 退出。", color)
         mod.STOP.clear()
         self._set_controls_enabled(True)
         self.setFocus()
@@ -1016,9 +1019,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ── 日志 / 关窗 ──
     def append_log(self, text):
-        self.log.moveCursor(self.log.textCursor().End)
-        self.log.insertPlainText(text)
-        self.log.moveCursor(self.log.textCursor().End)
+        cursor = self.log.textCursor()
+        cursor.movePosition(QtGui.QTextCursor.End)
+        for line in text.splitlines(keepends=True):
+            fmt = QtGui.QTextCharFormat()
+            if "[ERR" in line or "[ERROR" in line:
+                fmt.setForeground(QtGui.QColor("#c82333"))
+            elif "[WARN" in line:
+                fmt.setForeground(QtGui.QColor("#b8860b"))
+            elif "[ OK ]" in line:
+                fmt.setForeground(QtGui.QColor("#1e7e34"))
+            cursor.insertText(line, fmt)
+        self.log.setTextCursor(cursor)
+        self.log.moveCursor(QtGui.QTextCursor.End)
 
     def closeEvent(self, event):
         if self.ui_mode == "MANUAL" and self._ev is not None:
