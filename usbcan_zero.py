@@ -52,17 +52,17 @@ J3/J4 DM4340P 40、J5~J7 DM4310P 12.5 Nm；位置量程 J1/J2 12.566、
 
 用法：
 
-    python3 06_USBCAN自动标零.py                     # 交互选串口 → J7→J1 全标
-    python3 06_USBCAN自动标零.py --port /dev/ttyACM0
-    python3 06_USBCAN自动标零.py --list              # 只列出串口
-    python3 06_USBCAN自动标零.py --status            # 只读全轴状态后退出
-    python3 06_USBCAN自动标零.py --axes 5,6          # 指定轴/顺序
-    python3 06_USBCAN自动标零.py --axis 7            # 单轴
-    python3 06_USBCAN自动标零.py --seek-only         # 只撞限位、算 q_zero，不写电机
-    python3 06_USBCAN自动标零.py --yes               # 跳过结束确认；已使能时自动失能
-    python3 06_USBCAN自动标零.py --manual-zero 4     # 只对 J4 做单轴人工调零
-    python3 06_USBCAN自动标零.py --takeover          # err=1 时直接发保持帧接管（不失能）
-    python3 06_USBCAN自动标零.py --hz 100 --serial-baud 921600   # 高吞吐链路
+    python3 usbcan_zero.py                     # 交互选串口 → J7→J1 全标
+    python3 usbcan_zero.py --port /dev/ttyACM0
+    python3 usbcan_zero.py --list              # 只列出串口
+    python3 usbcan_zero.py --status            # 只读全轴状态后退出
+    python3 usbcan_zero.py --axes 5,6          # 指定轴/顺序
+    python3 usbcan_zero.py --axis 7            # 单轴
+    python3 usbcan_zero.py --seek-only         # 只撞限位、算 q_zero，不写电机
+    python3 usbcan_zero.py --yes               # 跳过结束确认；已使能时自动失能
+    python3 usbcan_zero.py --manual-zero 4     # 只对 J4 做单轴人工调零
+    python3 usbcan_zero.py --takeover          # err=1 时直接发保持帧接管（不失能）
+    python3 usbcan_zero.py --hz 100 --serial-baud 921600   # 高吞吐链路
 """
 
 from __future__ import annotations

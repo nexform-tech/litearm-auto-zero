@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""极简 PyQt5 外壳：复用 06_USBCAN自动标零.py 的已验证流程。
+"""极简 PyQt5 外壳：复用 usbcan_zero.py 的已验证流程。
 
 无模态弹窗；所有提示在主窗口的大字提示区完成。
 按键：
@@ -24,7 +24,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import pyqtSignal, pyqtSlot
 
 HERE = pathlib.Path(__file__).resolve().parent
-CORE = HERE / "06_USBCAN自动标零.py"
+CORE = HERE / "usbcan_zero.py"
 
 
 def load_core():
