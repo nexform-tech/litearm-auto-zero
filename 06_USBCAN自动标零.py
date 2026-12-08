@@ -808,13 +808,15 @@ class ArmBus:
                     for esc in bad:
                         if self.err.get(esc) == 0xD:
                             control_cmd(self.link, esc, CMD_CLEAR_ERR)
+                            time.sleep(0.02)
                         control_cmd(self.link, esc, CMD_ENABLE)
+                        time.sleep(0.02)
                     log("使能后仍有轴未就绪：" + ", ".join(
                         f"J{i}=0x{self.err.get(i, -1):X}" for i in bad),
                         "WARN")
-                    deadline = self.clock() + 1.0
-                    t_next = self.clock()
-                    while self.clock() < deadline:
+                    deadline = time.monotonic() + 2.0
+                    t_next = time.monotonic()
+                    while time.monotonic() < deadline:
                         self.poll(0)
                         for esc in self.ids:
                             if esc in self.hold_targets:
