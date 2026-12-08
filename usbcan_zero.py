@@ -100,6 +100,10 @@ ERR_TEXT = {
     0xB: "MOS 过温", 0xC: "线圈过温", 0xD: "通讯超时(空闲锁存)", 0xE: "过载",
 }
 
+# 0xB/0xC 是锁存码，但反馈里的温度是电机内部模型估算值（绕组热点），
+# 物理壳体温度可能只有 30~50℃。低于此值才允许 0xFB 清一次。
+TEMP_CLEAR_LIMIT = 70.0
+
 # 7 轴默认型号（与固件 defaults.c / litearm.yaml 一致）
 DEFAULT_MODELS = {
     1: "DM6248P", 2: "DM6248P",
@@ -996,6 +1000,18 @@ def print_states(states, ids, models):
               f"{models.get(esc, '?'):<9}{st['q']:+9.4f}  0x{err:<4X}"
               f"{st['t_mos']:>5}℃{st['t_coil']:>5}℃", flush=True)
     print("-" * 78, flush=True)
+    for esc in ids:
+        st = states.get(esc)
+        if st is None or esc not in STOPS:
+            continue
+        lo, hi = STOPS[esc]
+        q = st["q"]
+        if q < lo - 0.2 or q > hi + 0.2:
+            hint = ("（q≈±π：零点很可能写偏了 180°）"
+                    if abs(abs(q) - math.pi) < 0.3 else "")
+            log(f"J{esc} q={q:+.3f} 超出软限 [{lo:+.3f},{hi:+.3f}]，"
+                f"H/A 会被拒绝{hint}；请摆回正确零位后按该轴数字键写零",
+                "WARN")
 
 
 def handle_enabled_axes(bus, args):
@@ -1042,10 +1058,13 @@ def handle_enabled_axes(bus, args):
 
 
 def clear_faults(bus, ids, retries=3):
-    """自动清障：对 0x8~0xE（过温除外）发 0xFB，最多 retries 轮。
+    """自动清障：对 0x8~0xE 发 0xFB，最多 retries 轮。
 
-    0xD 是失能空闲锁存，交给 ensure_enabled；0xB/0xC 过温不盲目清。
-    返回仍未清除的轴列表。
+    0xD 是失能空闲锁存，交给 ensure_enabled。
+    0xB/0xC 是过温锁存码，但电机报的温度是内部模型估算值：堵转/顶死会
+    在几秒内把线圈模型从 25℃ 抬到 48℃，物理上并没热。所以按实测温度判：
+    MOS/线圈都低于 TEMP_CLEAR_LIMIT 就清一次；清完又立刻回来（真过温或
+    真的堵转）就停手，不会反复硬清。返回仍未清除的轴列表。
     """
     for attempt in range(max(1, retries)):
         bus.poll(0)
@@ -1056,8 +1075,17 @@ def clear_faults(bus, ids, retries=3):
         for esc in bad:
             err = bus.err.get(esc)
             if err in (0xB, 0xC):
-                log(f"J{esc} 过温 0x{err:X}，需冷却后再试", "ERROR")
-                continue
+                t_mos = bus.t_mos.get(esc)
+                t_coil = bus.t_coil.get(esc)
+                if (t_mos is None or t_coil is None
+                        or max(t_mos, t_coil) >= TEMP_CLEAR_LIMIT):
+                    log(f"J{esc} 过温 0x{err:X}"
+                        f"（MOS {t_mos}℃ / 线圈 {t_coil}℃），需冷却后再试",
+                        "ERROR")
+                    continue
+                log(f"J{esc} 报 0x{err:X}({ERR_TEXT[err]})，但实测 "
+                    f"MOS {t_mos}℃/线圈 {t_coil}℃ 未达 "
+                    f"{TEMP_CLEAR_LIMIT:g}℃；按锁存故障清一次", "WARN")
             control_cmd(bus.link, esc, CMD_CLEAR_ERR)
             time.sleep(0.02)
         deadline = time.monotonic() + 0.4

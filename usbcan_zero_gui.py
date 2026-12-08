@@ -595,10 +595,14 @@ class HomeWorker(threading.Thread):
         return out
 
     def _range_text(self, out):
-        return ("; ".join(
-            f"J{e} q={q:+.3f} 超出软限 [{lo:+.3f},{hi:+.3f}]"
-            for e, q, lo, hi in out)
-            + "；先断电/手动把该轴移回行程，或对该轴单独手动标零")
+        parts = []
+        for e, q, lo, hi in out:
+            hint = ""
+            if abs(abs(q) - math.pi) < 0.3:
+                hint = "（q≈±π，零点可能偏了 180°，按该轴数字键重新标零）"
+            parts.append(f"J{e} q={q:+.3f} 超出软限 [{lo:+.3f},{hi:+.3f}]{hint}")
+        return ("; ".join(parts)
+                + "；先手动把该轴移回行程，或对该轴单独手动标零")
 
     def _move_to_zero(self, bus, ids, t_next):
         o = self.opts
