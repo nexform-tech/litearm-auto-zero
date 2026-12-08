@@ -241,8 +241,12 @@ class AutoWorker(threading.Thread):
         mod.print_states(states, ids, models)
         missing = [i for i in ids if i not in states]
         if missing:
-            raise RuntimeError("读不到电机反馈："
-                               + ", ".join(f"J{i}" for i in missing))
+            names = ", ".join(f"J{i}" for i in missing)
+            if len(missing) == len(ids):
+                raise RuntimeError(
+                    "全部轴无反馈：检查电机电源/急停/CAN 线/终端电阻")
+            raise RuntimeError(
+                f"读不到 {names}：检查该轴电源/接线（其余轴正常）")
         bus.q = {i: states[i]["q"] for i in states}
         bus.err = {i: states[i]["err"] for i in states}
         bus.t_rx = {i: time.monotonic() for i in states}
@@ -258,7 +262,7 @@ class AutoWorker(threading.Thread):
             bus.err = {i: states[i]["err"] for i in states}
             bus.t_rx = {i: time.monotonic() for i in states}
 
-        bad = mod.safety_check(states, ids)
+        bad = mod.auto_clear_before_safety(bus, states, ids)
         if bad and not o.takeover:
             for esc, reason in bad:
                 mod.log(f"J{esc}：{reason}", "ERROR")
@@ -337,8 +341,12 @@ class ManualWorker(threading.Thread):
         mod.print_states(states, ids, models)
         missing = [i for i in ids if i not in states]
         if missing:
-            raise RuntimeError("读不到电机反馈："
-                               + ", ".join(f"J{i}" for i in missing))
+            names = ", ".join(f"J{i}" for i in missing)
+            if len(missing) == len(ids):
+                raise RuntimeError(
+                    "全部轴无反馈：检查电机电源/急停/CAN 线/终端电阻")
+            raise RuntimeError(
+                f"读不到 {names}：检查该轴电源/接线（其余轴正常）")
         bus.q = {i: states[i]["q"] for i in states}
         bus.err = {i: states[i]["err"] for i in states}
         bus.t_rx = {i: time.monotonic() for i in states}
@@ -354,7 +362,7 @@ class ManualWorker(threading.Thread):
             bus.err = {i: states[i]["err"] for i in states}
             bus.t_rx = {i: time.monotonic() for i in states}
 
-        bad = mod.safety_check(states, ids)
+        bad = mod.auto_clear_before_safety(bus, states, ids)
         if bad and not o.takeover:
             for esc, reason in bad:
                 mod.log(f"J{esc}：{reason}", "ERROR")
@@ -419,8 +427,12 @@ class HomeWorker(threading.Thread):
         mod.print_states(states, ids, models)
         missing = [i for i in ids if i not in states]
         if missing:
-            raise RuntimeError("读不到电机反馈："
-                               + ", ".join(f"J{i}" for i in missing))
+            names = ", ".join(f"J{i}" for i in missing)
+            if len(missing) == len(ids):
+                raise RuntimeError(
+                    "全部轴无反馈：检查电机电源/急停/CAN 线/终端电阻")
+            raise RuntimeError(
+                f"读不到 {names}：检查该轴电源/接线（其余轴正常）")
         bus.q = {i: states[i]["q"] for i in states}
         bus.err = {i: states[i]["err"] for i in states}
         bus.t_rx = {i: time.monotonic() for i in states}
@@ -436,7 +448,7 @@ class HomeWorker(threading.Thread):
             bus.err = {i: states[i]["err"] for i in states}
             bus.t_rx = {i: time.monotonic() for i in states}
 
-        bad = mod.safety_check(states, ids)
+        bad = mod.auto_clear_before_safety(bus, states, ids)
         if bad and not o.takeover:
             for esc, reason in bad:
                 mod.log(f"J{esc}：{reason}", "ERROR")

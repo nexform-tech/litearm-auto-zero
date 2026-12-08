@@ -826,6 +826,13 @@ class ArmBus:
                         if all(self.err.get(i) == 0x1 for i in self.ids):
                             break
                         t_next = _tick(self, t_next)
+                left = [i for i in self.ids if self.err.get(i) != 0x1]
+                if left:
+                    log("整臂使能失败：" + ", ".join(
+                        f"J{i}=0x{self.err.get(i, -1):X}" for i in left)
+                        + "；检查电机电源/急停/接线，必要时断电重启",
+                        "ERROR")
+                    return False
                 return True
             t_next = _tick(self, t_next)
         return False
@@ -1032,6 +1039,50 @@ def handle_enabled_axes(bus, args):
         return False, False
     log("整臂已失能，继续流程。", "OK")
     return True, True
+
+
+def clear_faults(bus, ids, retries=3):
+    """自动清障：对 0x8~0xE（过温除外）发 0xFB，最多 retries 轮。
+
+    0xD 是失能空闲锁存，交给 ensure_enabled；0xB/0xC 过温不盲目清。
+    返回仍未清除的轴列表。
+    """
+    for attempt in range(max(1, retries)):
+        bus.poll(0)
+        bad = [i for i in ids
+               if bus.err.get(i) not in (0x0, 0x1, 0xD)]
+        if not bad:
+            return []
+        for esc in bad:
+            err = bus.err.get(esc)
+            if err in (0xB, 0xC):
+                log(f"J{esc} 过温 0x{err:X}，需冷却后再试", "ERROR")
+                continue
+            control_cmd(bus.link, esc, CMD_CLEAR_ERR)
+            time.sleep(0.02)
+        deadline = time.monotonic() + 0.4
+        while time.monotonic() < deadline:
+            bus.poll(0)
+            time.sleep(0.01)
+        log(f"自动清障 {attempt + 1}/{retries}："
+            + ", ".join(f"J{i}=0x{bus.err.get(i, -1):X}" for i in bad),
+            "WARN")
+    bus.poll(0)
+    return [i for i in ids if bus.err.get(i) not in (0x0, 0x1, 0xD)]
+
+
+def auto_clear_before_safety(bus, states, ids):
+    """先自动清障，再用更新后的 err 做安全检查。"""
+    bad = clear_faults(bus, ids)
+    if bad:
+        for esc in bad:
+            log(f"J{esc}=0x{bus.err.get(esc, -1):X} 自动清障失败；"
+                f"检查电源/急停/接线，必要时断电重启", "ERROR")
+        return [(esc, "自动清障失败：检查电源/接线") for esc in bad]
+    for esc in ids:
+        if esc in states and esc in bus.err:
+            states[esc]["err"] = bus.err[esc]
+    return safety_check(states, ids)
 
 
 def safety_check(states, ids):
