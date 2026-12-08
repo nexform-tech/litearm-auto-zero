@@ -898,15 +898,22 @@ class MainWindow(QtWidgets.QMainWindow):
     def keyPressEvent(self, event):
         key = event.key()
         raw = event.text()
-        # 手动状态下按住 + / - 点动；自动重复只刷新死手心跳
-        if (self.ui_mode in ("MANUAL", "HOME")
-                and (raw in ("+", "=", "-")
-                     or key in (QtCore.Qt.Key_Plus, QtCore.Qt.Key_Minus))):
+        is_jog = (raw in ("+", "=", "-")
+                  or key in (QtCore.Qt.Key_Plus, QtCore.Qt.Key_Minus))
+        if event.isAutoRepeat():
+            # 长按 +/- 只刷新死手心跳，不重复写日志
+            if is_jog and self.ui_mode in ("MANUAL", "HOME"):
+                self.jog_dir = 1 if (raw in ("+", "=")
+                                     or key == QtCore.Qt.Key_Plus) else -1
+                self.jog_stamp = time.monotonic()
+            return
+        # 任何按键都给出日志反馈，即使是当前状态下的无效键
+        mod.log(f"按键 {self._key_name(key, raw)}｜{self._state_hint()}",
+                "INFO")
+        if is_jog and self.ui_mode in ("MANUAL", "HOME"):
             self.jog_dir = 1 if (raw in ("+", "=")
                                  or key == QtCore.Qt.Key_Plus) else -1
             self.jog_stamp = time.monotonic()
-            return
-        if event.isAutoRepeat():
             return
         text = raw.lower()
 
@@ -964,6 +971,42 @@ class MainWindow(QtWidgets.QMainWindow):
             self._start_manual(int(text))
         elif text == "h":
             self._start_home()
+
+    def _key_name(self, key, text):
+        if text and text.isprintable() and text.strip():
+            return text
+        mapping = {
+            QtCore.Qt.Key_Return: "Enter",
+            QtCore.Qt.Key_Enter: "Enter",
+            QtCore.Qt.Key_Escape: "Esc",
+            QtCore.Qt.Key_Plus: "+",
+            QtCore.Qt.Key_Minus: "-",
+            QtCore.Qt.Key_Left: "Left",
+            QtCore.Qt.Key_Right: "Right",
+            QtCore.Qt.Key_Up: "Up",
+            QtCore.Qt.Key_Down: "Down",
+            QtCore.Qt.Key_Space: "Space",
+        }
+        return mapping.get(
+            key, QtGui.QKeySequence(key).toString() or f"Key_{key}")
+
+    def _state_hint(self):
+        busy = self.worker is not None and self.worker.is_alive()
+        if self.ui_mode == "MANUAL":
+            ax = self._manual_axis
+            return (f"MANUAL J{ax}：按 [{ax}] 或 [Enter] 写零，"
+                    f"[Esc] 放弃")
+        if self.ui_mode == "HOME":
+            ax = self.home_axis if self.home_axis is not None else "1(默认)"
+            return (f"HOME J{ax}：[1]-[7] 选轴，[+]/[-] 点动，"
+                    f"[Esc] 取消，[D] 失能")
+        if self.ui_mode == "FINISH":
+            return "等待失能确认：按 [D]"
+        if self.ui_mode == "DISABLE":
+            return "等待确认：[D] 失能 / [Q] 取消"
+        if busy:
+            return "运行中：A/1-7/H/Q 被忽略，按 [D] 停止"
+        return "IDLE：[A] 自动，[1]-[7] 手动，[H] 回零，[D] 失能，[Q] 退出"
 
     def keyReleaseEvent(self, event):
         if event.isAutoRepeat():
