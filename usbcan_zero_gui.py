@@ -14,6 +14,7 @@
 
 import argparse
 import math
+import os
 import sys
 import threading
 import time
@@ -45,6 +46,68 @@ class StreamBridge(QtCore.QObject):
 
     def flush(self):
         pass
+
+    def isatty(self):
+        return False
+
+
+def _log_dir():
+    """日志目录：可执行文件/脚本旁边的 logs/；不可写时退回用户目录。"""
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    for d in (os.path.join(base, "logs"),
+              os.path.join(os.path.expanduser("~"), "litearm-zero-logs")):
+        try:
+            os.makedirs(d, exist_ok=True)
+            return d
+        except OSError:
+            continue
+    return None
+
+
+class TeeWriter:
+    """stdout/stderr 同时写到界面日志区和文件；文件逐行加时间戳。"""
+
+    def __init__(self, fp, stream):
+        self.fp = fp
+        self.stream = stream
+        self._buf = ""
+        self._lock = threading.Lock()
+
+    def write(self, s):
+        if not s:
+            return
+        try:
+            self.stream.write(s)
+        except Exception:                   # noqa: BLE001
+            pass
+        if self.fp is None:
+            return
+        with self._lock:
+            self._buf += s
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                self._write_line(line)
+
+    def _write_line(self, line):
+        try:
+            self.fp.write(f"[{time.strftime('%H:%M:%S')}] {line}\n")
+            self.fp.flush()
+        except Exception:                   # noqa: BLE001
+            pass
+
+    def flush(self):
+        try:
+            self.stream.flush()
+        except Exception:                   # noqa: BLE001
+            pass
+        if self.fp is not None:
+            with self._lock:
+                if self._buf:
+                    self._write_line(self._buf)
+                    self._buf = ""
 
     def isatty(self):
         return False
@@ -633,14 +696,35 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._bridge = StreamBridge()
         self._bridge.text.connect(self.append_log)
-        sys.stdout = self._bridge
-        sys.stderr = self._bridge
+        self._log_fp = None
+        self.log_path = ""
+        log_dir = _log_dir()
+        if log_dir:
+            path = os.path.join(
+                log_dir, time.strftime("zero-%Y%m%d-%H%M%S.log"))
+            try:
+                self._log_fp = open(path, "a", encoding="utf-8",
+                                    buffering=1)
+                self.log_path = path
+            except OSError:
+                self._log_fp = None
+        self._tee = TeeWriter(self._log_fp, self._bridge)
+        sys.stdout = self._tee
+        sys.stderr = self._tee
 
         self.ui = QtUi(self)
         mod.UI = self.ui
         mod.STOP.clear()
 
         self._build_ui()
+        print(f"===== {time.strftime('%Y-%m-%d %H:%M:%S')} "
+              f"litearm-zero 启动 =====", flush=True)
+        print(f"命令行：{' '.join(sys.argv)}", flush=True)
+        print(f"工作目录：{os.getcwd()}", flush=True)
+        if self.log_path:
+            print(f"日志文件：{self.log_path}", flush=True)
+        else:
+            print("日志文件：无法创建（只显示在本窗口）", flush=True)
         self.sig_input.connect(self._on_input)
         self.sig_manual.connect(self._on_manual)
         self.sig_finish.connect(self._on_finish)
@@ -1397,6 +1481,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ── 日志 / 关窗 ──
     def append_log(self, text):
+        if not hasattr(self, "log"):
+            return
         cursor = self.log.textCursor()
         cursor.movePosition(QtGui.QTextCursor.End)
         for line in text.splitlines(keepends=True):
@@ -1427,6 +1513,13 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.lbl_status.setText("仍在停止中，请稍后再关窗口")
                 event.ignore()
                 return
+        if self._log_fp is not None:
+            try:
+                self._tee.flush()
+                self._log_fp.close()
+            except Exception:               # noqa: BLE001
+                pass
+            self._log_fp = None
         event.accept()
 
 
