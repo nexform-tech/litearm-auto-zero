@@ -605,6 +605,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.home_write = None
         self.jog_dir = 0
         self.jog_stamp = 0.0
+        self._mouse_jog_dir = 0
         self.setWindowTitle("litearm 自动/手动标零")
         self.resize(980, 720)
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
@@ -629,6 +630,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self.refresh_states)
         self._timer.start(200)
+        self._jog_timer = QtCore.QTimer(self)
+        self._jog_timer.timeout.connect(self._mouse_jog_tick)
+        self._jog_timer.start(100)
 
         self._scan_ports()
         if port:
@@ -698,6 +702,21 @@ class MainWindow(QtWidgets.QMainWindow):
             b.clicked.connect(lambda _=False, a=i: self._manual_button(a))
             manual_row.addWidget(b)
             self.manual_btns.append(b)
+        manual_row.addSpacing(12)
+        manual_row.addWidget(QtWidgets.QLabel("点动："))
+        self.btn_jog_minus = QtWidgets.QPushButton("[-]")
+        self.btn_jog_plus = QtWidgets.QPushButton("[+]")
+        for b in (self.btn_jog_minus, self.btn_jog_plus):
+            b.setFocusPolicy(QtCore.Qt.NoFocus)
+            b.setToolTip("按住点动；松开停止")
+            manual_row.addWidget(b)
+        manual_row.addSpacing(12)
+        manual_row.addWidget(QtWidgets.QLabel("动作："))
+        self.btn_write = QtWidgets.QPushButton("[写零]")
+        self.btn_cancel = QtWidgets.QPushButton("[取消]")
+        for b in (self.btn_write, self.btn_cancel):
+            b.setFocusPolicy(QtCore.Qt.NoFocus)
+            manual_row.addWidget(b)
         manual_row.addStretch(1)
         root.addLayout(manual_row)
 
@@ -745,6 +764,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_auto.clicked.connect(self._start_auto)
         self.btn_home.clicked.connect(self._start_home)
         self.btn_disable.clicked.connect(self._stop)
+        self.btn_jog_plus.pressed.connect(
+            lambda: self._jog_button_pressed(+1))
+        self.btn_jog_plus.released.connect(self._jog_button_released)
+        self.btn_jog_minus.pressed.connect(
+            lambda: self._jog_button_pressed(-1))
+        self.btn_jog_minus.released.connect(self._jog_button_released)
+        self.btn_write.clicked.connect(self._mouse_write)
+        self.btn_cancel.clicked.connect(self._mouse_cancel)
+        self._update_action_buttons()
 
     # ── 串口 / 参数 ──
     def _scan_ports(self):
@@ -813,6 +841,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.worker = AutoWorker(self, port, axes, opts)
         self.worker.start()
         self._set_controls_enabled(False)
+        self._update_action_buttons()
         self.setFocus()
 
     def _start_manual(self, axis):
@@ -830,6 +859,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.worker = ManualWorker(self, port, axis, opts)
         self.worker.start()
         self._set_controls_enabled(False)
+        self._update_action_buttons()
         self.setFocus()
 
     def _start_home(self):
@@ -848,6 +878,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.worker = HomeWorker(self, port, opts)
         self.worker.start()
         self._set_controls_enabled(False)
+        self._update_action_buttons()
         self.setFocus()
 
     def _stop(self):
@@ -875,8 +906,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._manual_axis = axis
         self.jog_dir = 0
         self.jog_stamp = 0.0
+        self._mouse_jog_dir = 0
         self._show(f"J{axis} 手动标零：拖动，或按住 [+]/[-] 点动\n"
                    f"按 [{axis}] 或 [Enter] 写零，按 [Esc] 放弃")
+        self._update_action_buttons()
 
     @pyqtSlot(str, object, object)
     def _on_finish(self, prompt, ev, box):
@@ -884,6 +917,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._ev = ev
         self._box = box
         self._show(f"{prompt}\n托住/支撑后按 [D] 失能整臂")
+        self._update_action_buttons()
 
     @pyqtSlot(int, str)
     def _on_home_zero(self, axis, result):
@@ -899,10 +933,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.home_write = None
         self.jog_dir = 0
         self.jog_stamp = 0.0
+        self._mouse_jog_dir = 0
         for b in self.manual_btns:
             b.setEnabled(True)
         self._show("已回零，整臂保持。\n按 [1]-[7] 选关节，"
                    "同数字/[Enter] 写零；[+]/[-] 点动，[D] 失能。")
+        self._update_action_buttons()
 
     def _manual_button(self, axis):
         if self.ui_mode == "HOME":
@@ -941,6 +977,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._ev = ev
         self._box = box
         self._show(f"{prompt}\n按 [D] 失能整臂，按 [Q] 取消")
+        self._update_action_buttons()
 
     @pyqtSlot(int)
     def _on_done(self, rc):
@@ -956,6 +993,7 @@ class MainWindow(QtWidgets.QMainWindow):
                    f"按 [A] 重跑，[1]-[7] 手动，[Q] 退出。", color)
         mod.STOP.clear()
         self._set_controls_enabled(True)
+        self._update_action_buttons()
         self.setFocus()
 
     def _set_controls_enabled(self, enabled):
@@ -963,9 +1001,67 @@ class MainWindow(QtWidgets.QMainWindow):
                   self.edit_axes, self.spin_v, *self.manual_btns):
             w.setEnabled(enabled)
 
+    def _update_action_buttons(self):
+        active = self.ui_mode in ("MANUAL", "HOME")
+        for b in (self.btn_jog_plus, self.btn_jog_minus,
+                  self.btn_write, self.btn_cancel):
+            b.setEnabled(active)
+        if not active:
+            self._mouse_jog_dir = 0
+            self.jog_dir = 0
+
+    def _jog_button_pressed(self, direction):
+        if self.ui_mode not in ("MANUAL", "HOME"):
+            mod.log("鼠标点动：当前状态不支持", "WARN")
+            return
+        self._mouse_jog_dir = direction
+        self.jog_dir = direction
+        self.jog_stamp = time.monotonic()
+        mod.log(f"鼠标按住 {'+' if direction > 0 else '-'}：开始点动",
+                "INFO")
+
+    def _jog_button_released(self):
+        if self._mouse_jog_dir == 0:
+            return
+        self._mouse_jog_dir = 0
+        self.jog_dir = 0
+        mod.log("鼠标松开：停止点动", "INFO")
+
+    def _mouse_jog_tick(self):
+        if self._mouse_jog_dir and self.ui_mode in ("MANUAL", "HOME"):
+            self.jog_dir = self._mouse_jog_dir
+            self.jog_stamp = time.monotonic()
+
+    def _mouse_write(self):
+        if self.ui_mode == "MANUAL" and self._manual_axis is not None:
+            mod.log(f"鼠标 [写零]：确认写入 J{self._manual_axis} 零点"
+                    f"（0xFE+0xAA）", "WARN")
+            self._box["cancel"] = False
+            self._ev.set()
+            self._set_mode("IDLE", f"J{self._manual_axis} 写零中…")
+        elif self.ui_mode == "HOME":
+            ax = self.home_axis if self.home_axis is not None else 1
+            self._home_confirm_zero(ax, "鼠标写零")
+        else:
+            mod.log("鼠标 [写零]：当前状态不支持", "WARN")
+
+    def _mouse_cancel(self):
+        if self.ui_mode == "MANUAL":
+            mod.log(f"鼠标 [取消]：放弃 J{self._manual_axis}，不写零",
+                    "WARN")
+            self._box["cancel"] = True
+            self._ev.set()
+            self._set_mode("IDLE", "已放弃，按 [A] 或 [1]-[7] 重新开始。")
+        elif self.ui_mode == "HOME":
+            mod.log("鼠标 [取消]：取消 HOME 点动选择", "INFO")
+            self._select_home_axis(None)
+        else:
+            mod.log("鼠标 [取消]：当前状态不支持", "WARN")
+
     def _set_mode(self, mode, text):
         self.ui_mode = mode
         self._show(text)
+        self._update_action_buttons()
 
     # ── 键盘 ──
     def keyPressEvent(self, event):
