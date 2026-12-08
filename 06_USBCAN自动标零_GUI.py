@@ -368,10 +368,125 @@ class ManualWorker(threading.Thread):
         return rc
 
 
+class HomeWorker(threading.Thread):
+    def __init__(self, win, port, opts):
+        super().__init__(daemon=True)
+        self.win = win
+        self.port = port
+        self.opts = opts
+        self.link = None
+        self.bus = None
+
+    def run(self):
+        rc = 2
+        try:
+            rc = self._run()
+        except KeyboardInterrupt:
+            mod.log("回零已停止。", "WARN")
+            if self.bus is not None and self.bus.controlling:
+                try:
+                    mod._disable_with_prompt(self.bus, self.opts)
+                except Exception:                # noqa: BLE001
+                    pass
+            rc = 130
+        except Exception as exc:                 # noqa: BLE001
+            mod.log(f"{exc.__class__.__name__}: {exc}", "ERROR")
+            if self.bus is not None and self.bus.controlling:
+                try:
+                    mod._disable_with_prompt(self.bus, self.opts)
+                except Exception:                # noqa: BLE001
+                    pass
+            rc = 2
+        finally:
+            if self.link is not None:
+                try:
+                    self.link.close()
+                except Exception:                # noqa: BLE001
+                    pass
+            self.win.sig_done.emit(rc)
+
+    def _run(self):
+        o = self.opts
+        link = mod.SlcanLink(self.port, o.bitrate, o.serial_baud)
+        link.open()
+        self.link = link
+        mod.log(f"已打开 {self.port}（{o.bitrate}）", "OK")
+        ids = [1, 2, 3, 4, 5, 6, 7]
+        models = dict(mod.DEFAULT_MODELS)
+        bus = mod.ArmBus(link, ids, models, o.hz)
+        self.bus = bus
+        states = mod.read_states(link, ids, models, o.timeout, retries=4)
+        mod.print_states(states, ids, models)
+        missing = [i for i in ids if i not in states]
+        if missing:
+            raise RuntimeError("读不到电机反馈："
+                               + ", ".join(f"J{i}" for i in missing))
+        bus.q = {i: states[i]["q"] for i in states}
+        bus.err = {i: states[i]["err"] for i in states}
+        bus.t_rx = {i: time.monotonic() for i in states}
+
+        ok, changed = mod.handle_enabled_axes(bus, o)
+        if not ok:
+            raise RuntimeError("整臂已使能且未失能，中止")
+        if changed:
+            states = mod.read_states(link, ids, models, o.timeout, retries=3)
+            if len(states) < len(ids):
+                raise RuntimeError("失能后状态读取不全")
+            bus.q = {i: states[i]["q"] for i in states}
+            bus.err = {i: states[i]["err"] for i in states}
+            bus.t_rx = {i: time.monotonic() for i in states}
+
+        bad = mod.safety_check(states, ids)
+        if bad and not o.takeover:
+            for esc, reason in bad:
+                mod.log(f"J{esc}：{reason}", "ERROR")
+            raise RuntimeError("安全前置检查未通过")
+        bus.latch_hold()
+        if not bus.ensure_enabled():
+            raise RuntimeError("整臂使能未确认（7 轴 err 未全为 1）")
+        mod.log(f"整臂已使能，开始回零（速度 {o.v_seek:.2f} rad/s）…", "OK")
+
+        targets = {esc: bus.q[esc] for esc in ids}
+        t_prev = time.monotonic()
+        t_next = time.monotonic()
+        while True:
+            mod.check_stop()
+            now = time.monotonic()
+            dt = min(max(now - t_prev, 0.0), 0.05)
+            t_prev = now
+            done = True
+            for esc in ids:
+                step = o.v_seek * dt
+                d = -targets[esc]
+                targets[esc] += max(-step, min(step, d))
+                if abs(targets[esc]) > 1e-3:
+                    done = False
+            bus.poll(0)
+            bus.check_fresh()
+            for esc in ids:
+                kp, kd = mod.HOLD_GAIN[esc]
+                bus.send_mit(esc, targets[esc], 0.0, kp, kd, 0.0)
+            if done:
+                break
+            t_next = mod._tick(bus, t_next)
+
+        mod.log("回零完成，整臂保持 q≈0；托住后按 [D] 失能。", "OK")
+        self.win.sig_homed.emit()
+        while True:
+            mod.check_stop()
+            bus.poll(0)
+            bus.check_fresh()
+            for esc in ids:
+                kp, kd = mod.HOLD_GAIN[esc]
+                bus.send_mit(esc, 0.0, 0.0, kp, kd, 0.0)
+            t_next = mod._tick(bus, t_next)
+
+
 class MainWindow(QtWidgets.QMainWindow):
     sig_input = pyqtSignal(str, object, object)
     sig_manual = pyqtSignal(int, object, object)
     sig_finish = pyqtSignal(str, object, object)
+    sig_homed = pyqtSignal()
     sig_done = pyqtSignal(int)
 
     def __init__(self, port=""):
@@ -400,6 +515,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sig_input.connect(self._on_input)
         self.sig_manual.connect(self._on_manual)
         self.sig_finish.connect(self._on_finish)
+        self.sig_homed.connect(self._on_homed)
         self.sig_done.connect(self._on_done)
 
         self._timer = QtCore.QTimer(self)
@@ -415,8 +531,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cb_port.setCurrentIndex(idx)
         self.setFocus()
         self.lbl_prompt.setText(
-            "就绪：按 [A] 自动标零；按 [1]-[7] 手动标零；按 [Q] 退出。")
-        mod.log("就绪：A 自动 / 1-7 手动 / Q 退出。", "INFO")
+            "就绪：按 [A] 自动标零；按 [1]-[7] 手动标零；"
+            "按 [H] 回零；按 [Q] 退出。")
+        mod.log("就绪：A 自动 / 1-7 手动 / H 回零 / Q 退出。", "INFO")
 
     def _build_ui(self):
         central = QtWidgets.QWidget(self)
@@ -432,8 +549,10 @@ class MainWindow(QtWidgets.QMainWindow):
         top.addWidget(self.cb_port, 2)
         self.btn_scan = QtWidgets.QPushButton("刷新")
         self.btn_auto = QtWidgets.QPushButton("[A] 自动标零")
+        self.btn_home = QtWidgets.QPushButton("[H] 回零")
         self.btn_disable = QtWidgets.QPushButton("[D] 失能")
-        for b in (self.btn_scan, self.btn_auto, self.btn_disable):
+        for b in (self.btn_scan, self.btn_auto, self.btn_home,
+                  self.btn_disable):
             b.setFocusPolicy(QtCore.Qt.NoFocus)
             top.addWidget(b)
         root.addLayout(top)
@@ -516,6 +635,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.btn_scan.clicked.connect(self._scan_ports)
         self.btn_auto.clicked.connect(self._start_auto)
+        self.btn_home.clicked.connect(self._start_home)
         self.btn_disable.clicked.connect(self._stop)
 
     # ── 串口 / 参数 ──
@@ -604,6 +724,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self._set_controls_enabled(False)
         self.setFocus()
 
+    def _start_home(self):
+        if self.worker is not None and self.worker.is_alive():
+            return
+        port = self._current_port()
+        if not port:
+            self._show("请选择/输入 SLCAN 串口。")
+            return
+        opts = self._opts()
+        mod.STOP.clear()
+        self._show("回零中…")
+        mod.log("=" * 60)
+        mod.log(f"回零：{port}，速度 {opts.v_seek:g} rad/s")
+        self.worker = HomeWorker(self, port, opts)
+        self.worker.start()
+        self._set_controls_enabled(False)
+        self.setFocus()
+
     def _stop(self):
         if self.ui_mode == "FINISH" and self._ev is not None:
             self._ev.set()
@@ -637,6 +774,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._box = box
         self._show(f"{prompt}\n托住/支撑后按 [D] 失能整臂")
 
+    @pyqtSlot()
+    def _on_homed(self):
+        self._show("已回零，整臂保持 q≈0；托住后按 [D] 失能。")
+
     @pyqtSlot(str, object, object)
     def _on_input(self, prompt, ev, box):
         self.ui_mode = "DISABLE"
@@ -658,8 +799,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setFocus()
 
     def _set_controls_enabled(self, enabled):
-        for w in (self.btn_scan, self.btn_auto, self.edit_axes, self.spin_v,
-                  *self.manual_btns):
+        for w in (self.btn_scan, self.btn_auto, self.btn_home,
+                  self.edit_axes, self.spin_v, *self.manual_btns):
             w.setEnabled(enabled)
 
     def _set_mode(self, mode, text):
@@ -711,16 +852,20 @@ class MainWindow(QtWidgets.QMainWindow):
             self._set_mode("IDLE", "处理中…")
             return
 
+        if text == "d":
+            self._stop()
+            return
+        if text == "q":
+            self.close()
+            return
         if self.worker is not None and self.worker.is_alive():
             return
         if text == "a":
             self._start_auto()
         elif len(text) == 1 and text in "1234567":
             self._start_manual(int(text))
-        elif text == "d":
-            self._stop()
-        elif text == "q":
-            self.close()
+        elif text == "h":
+            self._start_home()
 
     def keyReleaseEvent(self, event):
         if event.isAutoRepeat():
