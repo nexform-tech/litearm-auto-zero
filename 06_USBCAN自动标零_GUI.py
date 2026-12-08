@@ -38,6 +38,11 @@ def load_core():
 
 mod = load_core()
 
+JOG_SPEED = 0.1      # rad/s
+JOG_LEAD = 0.05      # 指令目标最多领先实测，避免堵转时出力过大
+JOG_DEADMAN = 0.5    # 秒；超过这么久没收到按键心跳就停
+JOG_STOP_DELAY = 0.08
+
 
 def _excepthook(etype, value, tb):
     import traceback
@@ -80,20 +85,91 @@ class QtUi:
         self.win.sig_manual.emit(int(exclude), ev, box)
         t_next = time.monotonic()
         next_refresh = 0.0
-        while not ev.is_set():
-            mod.check_stop()
-            bus.poll(0)
-            bus.check_fresh(exclude=exclude)
+        jog_active = False
+        jog_target = 0.0
+        jog_zero_since = None
+        last = time.monotonic()
+
+        def hold_others():
             for esc in bus.ids:
                 if esc == exclude:
                     continue
                 hkp, hkd = mod.HOLD_GAIN[esc]
                 bus.send_mit(esc, bus.hold_targets[esc], 0.0, hkp, hkd, 0.0)
+
+        def stop_jog():
+            nonlocal jog_active
+            bus.disable_axis(exclude)
+            deadline = time.monotonic() + 0.2
+            while time.monotonic() < deadline:
+                bus.poll(0)
+                hold_others()
+                if bus.err.get(exclude) in (0x0, 0xD):
+                    break
+                time.sleep(0.005)
+            jog_active = False
+            return bus.err.get(exclude) in (0x0, 0xD)
+
+        while not ev.is_set():
+            mod.check_stop()
             now = time.monotonic()
-            if now >= next_refresh:
+            dt = min(max(now - last, 0.0), 0.05)
+            last = now
+            bus.poll(0)
+
+            direction = self.win.jog_dir
+            if direction and now - self.win.jog_stamp > JOG_DEADMAN:
+                direction = 0
+            if direction:
+                jog_zero_since = None
+                if not jog_active:
+                    bus.hold_targets[exclude] = bus.q.get(exclude, 0.0)
+                    try:
+                        ok = bus.enable_axis(exclude)
+                    except Exception as exc:        # noqa: BLE001
+                        mod.log(f"J{exclude} 点动使能失败：{exc}", "ERROR")
+                        ok = False
+                    if not ok:
+                        mod.log(f"J{exclude} 点动使能失败", "ERROR")
+                        self.win.jog_dir = 0
+                        direction = 0
+                    else:
+                        jog_active = True
+                        jog_target = bus.q.get(exclude, 0.0)
+                if jog_active and direction:
+                    q_now = bus.q.get(exclude, jog_target)
+                    jog_target += direction * JOG_SPEED * dt
+                    if abs(jog_target - q_now) > JOG_LEAD:
+                        jog_target = q_now + direction * JOG_LEAD
+                    lo, hi = mod.STOPS[exclude]
+                    jog_target = max(lo, min(hi, jog_target))
+                    kp, kd = mod.HOLD_GAIN[exclude]
+                    bus.send_mit(exclude, jog_target, 0.0, kp, kd, 0.0)
+                    if (bus.err.get(exclude) != 0x1
+                            or now - bus.t_rx.get(exclude, 0.0)
+                            > mod.FEEDBACK_TIMEOUT):
+                        mod.log(f"J{exclude} 点动中反馈/故障，停止", "ERROR")
+                        stop_jog()
+                        self.win.jog_dir = 0
+            elif jog_active:
+                if jog_zero_since is None:
+                    jog_zero_since = now
+                elif now - jog_zero_since > JOG_STOP_DELAY:
+                    if not stop_jog():
+                        mod.log(f"J{exclude} 点动后失能失败", "ERROR")
+                    jog_zero_since = None
+
+            hold_others()
+            bus.check_fresh(exclude=exclude)
+            if not jog_active and now >= next_refresh:
                 bus.link.send(0x7FF, mod.refresh_cmd(exclude))
                 next_refresh = now + 0.1
             t_next = mod._tick(bus, t_next)
+
+        if jog_active:
+            if not stop_jog():
+                mod.log(f"J{exclude} 点动后失能失败，取消写零", "ERROR")
+                box["cancel"] = True
         return not box.get("cancel", False)
 
     def finish_hold(self, bus, prompt):
@@ -305,6 +381,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._ev = None
         self._box = None
         self._manual_axis = None
+        self.jog_dir = 0
+        self.jog_stamp = 0.0
         self.setWindowTitle("litearm 自动/手动标零")
         self.resize(980, 720)
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
@@ -547,7 +625,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._ev = ev
         self._box = box
         self._manual_axis = axis
-        self._show(f"J{axis} 手动标零：拖动到目标位置\n"
+        self.jog_dir = 0
+        self.jog_stamp = 0.0
+        self._show(f"J{axis} 手动标零：拖动，或按住 [+]/[-] 点动\n"
                    f"按 [{axis}] 或 [Enter] 写零，按 [Esc] 放弃")
 
     @pyqtSlot(str, object, object)
@@ -570,6 +650,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ui_mode = "IDLE"
         self._ev = None
         self._box = None
+        self.jog_dir = 0
         self._show(f"流程结束（返回码 {rc}）。"
                    f"按 [A] 重跑，[1]-[7] 手动，[Q] 退出。")
         mod.STOP.clear()
@@ -587,10 +668,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ── 键盘 ──
     def keyPressEvent(self, event):
+        key = event.key()
+        raw = event.text()
+        # 手动状态下按住 + / - 点动；自动重复只刷新死手心跳
+        if (self.ui_mode == "MANUAL"
+                and (raw in ("+", "=", "-")
+                     or key in (QtCore.Qt.Key_Plus, QtCore.Qt.Key_Minus))):
+            self.jog_dir = 1 if (raw in ("+", "=")
+                                 or key == QtCore.Qt.Key_Plus) else -1
+            self.jog_stamp = time.monotonic()
+            return
         if event.isAutoRepeat():
             return
-        key = event.key()
-        text = event.text().lower()
+        text = raw.lower()
 
         if self.ui_mode == "MANUAL":
             if ((len(text) == 1 and text == str(self._manual_axis))
@@ -632,6 +722,17 @@ class MainWindow(QtWidgets.QMainWindow):
         elif text == "q":
             self.close()
 
+    def keyReleaseEvent(self, event):
+        if event.isAutoRepeat():
+            return
+        raw = event.text()
+        if (raw in ("+", "=", "-")
+                or event.key() in (QtCore.Qt.Key_Plus,
+                                   QtCore.Qt.Key_Minus)):
+            if self.ui_mode == "MANUAL":
+                self.jog_dir = 0
+        super().keyReleaseEvent(event)
+
     # ── 表格刷新 ──
     def refresh_states(self):
         worker = self.worker
@@ -660,8 +761,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._show(
                     f"J{self._manual_axis} 当前角：q={q:+.4f} rad "
                     f"({math.degrees(q):+.1f}°)\n"
-                    f"按 [{self._manual_axis}] 或 [Enter] 写零，"
-                    f"按 [Esc] 放弃")
+                    f"拖动或按住 [+]/[-] 点动；按 [{self._manual_axis}] "
+                    f"或 [Enter] 写零，按 [Esc] 放弃")
 
     # ── 日志 / 关窗 ──
     def append_log(self, text):
