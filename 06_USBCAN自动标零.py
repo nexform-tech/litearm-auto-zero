@@ -799,7 +799,31 @@ class ArmBus:
                     self.send_mit(esc, self.hold_targets[esc], 0.0, hkp, hkd, 0.0)
             if all(self.err.get(i) == 0x1 for i in self.ids):
                 self.controlling = True
-                self.hold_except(None, seconds=0.2)
+                # 刚使能时可能有轴还停在 0xD 的瞬态/旧帧上：
+                # 先稳定保持 0.2s，再对仍未使能的轴补一次清障+使能。
+                self.hold_except(None, seconds=0.2, check=False)
+                self.poll(0.05)
+                bad = [i for i in self.ids if self.err.get(i) != 0x1]
+                if bad:
+                    for esc in bad:
+                        if self.err.get(esc) == 0xD:
+                            control_cmd(self.link, esc, CMD_CLEAR_ERR)
+                        control_cmd(self.link, esc, CMD_ENABLE)
+                    log("使能后仍有轴未就绪：" + ", ".join(
+                        f"J{i}=0x{self.err.get(i, -1):X}" for i in bad),
+                        "WARN")
+                    deadline = self.clock() + 1.0
+                    t_next = self.clock()
+                    while self.clock() < deadline:
+                        self.poll(0)
+                        for esc in self.ids:
+                            if esc in self.hold_targets:
+                                hkp, hkd = HOLD_GAIN[esc]
+                                self.send_mit(esc, self.hold_targets[esc],
+                                              0.0, hkp, hkd, 0.0)
+                        if all(self.err.get(i) == 0x1 for i in self.ids):
+                            break
+                        t_next = _tick(self, t_next)
                 return True
             t_next = _tick(self, t_next)
         return False
