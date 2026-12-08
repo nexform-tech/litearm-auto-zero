@@ -484,6 +484,9 @@ class HomeWorker(threading.Thread):
                 result = self._write_zero_home(bus, int(write_ax),
                                                home_targets, ids)
                 self.win.sig_home_zero.emit(int(write_ax), result)
+                # 本轴零点已写完，周期结束；+/- 立即回到默认 J1。
+                self.win.home_axis = None
+                self.win.jog_dir = 0
                 selected = None
                 t_prev = time.monotonic()
                 continue
@@ -1110,8 +1113,12 @@ class MainWindow(QtWidgets.QMainWindow):
     @pyqtSlot(int, str)
     def _on_home_zero(self, axis, result):
         color = "#1e7e34" if result == "OK" else "#c82333"
-        self._show(f"HOME：J{axis} 写零结果 {result}。\n"
-                   f"继续 [+]/[-] 点动，[D] 失能。", color)
+        # 该轴零点已写完，一个周期结束：清掉选择，+/- 回到默认 J1。
+        self.home_axis = None
+        self.jog_dir = 0
+        self._show(f"HOME：J{axis} 写零结果 {result}，本轴周期结束。\n"
+                   f"未选择关节：+/- 默认点动 J1；[1]-[7] 选轴，"
+                   f"[A] 自动，[H] 回零，[D] 失能。", color)
         self.setFocus()
 
     @pyqtSlot()
