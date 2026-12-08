@@ -410,7 +410,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 if col == 0:
                     item.setText(f"J{row_i + 1}")
                 self.table.setItem(row_i, col, item)
-        self.table.setMaximumHeight(230)
+        self.table.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        row_h = max(28, self.table.fontMetrics().height() + 8)
+        self.table.verticalHeader().setDefaultSectionSize(row_h)
+        header_h = self.table.horizontalHeader().sizeHint().height()
+        self.table.setFixedHeight(7 * row_h + header_h + 6)
         root.addWidget(self.table)
 
         self.lbl_prompt = QtWidgets.QLabel("")
