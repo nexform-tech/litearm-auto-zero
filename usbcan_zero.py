@@ -1404,16 +1404,21 @@ def run_axis(bus, axis, args):
         return 0 if ok else 1
     finally:
         # 正常完成时整臂保持使能交给下一轴/结束流程；异常时继续保持，
-        # 等人工确认后再失能，不能直接掉臂。
-        if sys.exc_info()[0] is not None and bus.controlling:
-            log("流程异常，整臂仍在保持；确认安全后失能。", "WARN")
-            try:
-                _disable_with_prompt(bus, args, axis)
-            except Exception:                   # noqa: BLE001
+        # 等人工确认后再失能，不能直接掉臂。用户主动停止（D/Ctrl+C）
+        # 不在这里二次确认，交给调用方一次性失能。
+        exc = sys.exc_info()[1]
+        if exc is not None and bus.controlling:
+            if isinstance(exc, KeyboardInterrupt):
+                log("已停止，整臂仍在保持。", "WARN")
+            else:
+                log("流程异常，整臂仍在保持；确认安全后失能。", "WARN")
                 try:
-                    bus.disable_all()
+                    _disable_with_prompt(bus, args, axis)
                 except Exception:               # noqa: BLE001
-                    pass
+                    try:
+                        bus.disable_all()
+                    except Exception:           # noqa: BLE001
+                        pass
 
 
 

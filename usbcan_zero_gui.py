@@ -279,20 +279,34 @@ class HomeWorker(threading.Thread):
         try:
             rc = self._run()
         except KeyboardInterrupt:
-            mod.log("回零已停止。", "WARN")
+            mod.log("已停止。", "WARN")
             if self.bus is not None and self.bus.controlling:
-                try:
-                    mod._disable_with_prompt(self.bus, self.opts)
-                except Exception:                # noqa: BLE001
-                    pass
+                if getattr(self.win, "_user_disabled", False):
+                    try:
+                        self.bus.disable_all()
+                        mod.log("已失能整臂。按 [E] 重新使能。", "WARN")
+                    except Exception:            # noqa: BLE001
+                        pass
+                else:
+                    try:
+                        mod._disable_with_prompt(self.bus, self.opts)
+                    except Exception:            # noqa: BLE001
+                        pass
             rc = 130
         except Exception as exc:                 # noqa: BLE001
             mod.log(f"{exc.__class__.__name__}: {exc}", "ERROR")
             if self.bus is not None and self.bus.controlling:
-                try:
-                    mod._disable_with_prompt(self.bus, self.opts)
-                except Exception:                # noqa: BLE001
-                    pass
+                if getattr(self.win, "_user_disabled", False):
+                    try:
+                        self.bus.disable_all()
+                        mod.log("已失能整臂。按 [E] 重新使能。", "WARN")
+                    except Exception:            # noqa: BLE001
+                        pass
+                else:
+                    try:
+                        mod._disable_with_prompt(self.bus, self.opts)
+                    except Exception:            # noqa: BLE001
+                        pass
             rc = 2
         finally:
             if self.link is not None:
@@ -370,6 +384,11 @@ class HomeWorker(threading.Thread):
         jog_speed = float(o.v_seek)
         while True:
             mod.check_stop()
+            if self.win.home_disable:
+                self.win.home_disable = False
+                bus.disable_all()
+                mod.log("已失能整臂。按 [E] 重新使能。", "WARN")
+                return 0
             if self.win.home_auto:
                 self.win.home_auto = False
                 self.win.jog_dir = 0
@@ -602,7 +621,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.home_write = None
         self.home_auto = False
         self.home_home = False
+        self.home_disable = False
         self.auto_busy = False
+        self._user_disabled = False
         self.jog_dir = 0
         self.jog_stamp = 0.0
         self._mouse_jog_dir = 0
@@ -841,6 +862,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.home_write = None
         self.home_auto = False
         self.home_home = False
+        self.home_disable = False
+        self._user_disabled = False
         self._show("自动标零启动…")
         mod.log("=" * 60)
         mod.log(f"自动：串口 {port}，轴 {axes}，"
@@ -888,6 +911,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.home_write = None
         self.home_auto = False
         self.home_home = False
+        self.home_disable = False
+        self._user_disabled = False
         self._show("回零中…")
         mod.log("=" * 60)
         mod.log(f"回零：{port}，速度 {opts.v_seek:g} rad/s")
@@ -916,6 +941,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.home_write = None
         self.home_auto = False
         self.home_home = False
+        self.home_disable = False
+        self._user_disabled = False
         self._show("使能清错中…")
         mod.log("=" * 60)
         mod.log(f"使能清错：{port}，速度 {opts.v_seek:g} rad/s")
@@ -958,10 +985,16 @@ class MainWindow(QtWidgets.QMainWindow):
             self._show("失能中…")
             return
         if self.worker is not None and self.worker.is_alive():
-            mod.STOP.set()
-            self._show("正在停止；稍后按 [D] 确认失能（期间保持使能）…")
-        else:
-            self._show("当前没有运行中的流程。")
+            # D = 立即失能，一次按键完成，不再二次确认。
+            self._user_disabled = True
+            mod.log("失能整臂…", "WARN")
+            self._show("失能中…")
+            if self.auto_busy:
+                mod.STOP.set()      # 自动标零中：先中断，再一次性失能
+            else:
+                self.home_disable = True
+            return
+        self._show("当前未使能。")
 
     # ── 状态提示 ──
     def _show(self, text, color="#1a6fb5"):
@@ -1065,11 +1098,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.home_write = None
         self.home_auto = False
         self.home_home = False
+        self.home_disable = False
         self.auto_busy = False
         self.jog_dir = 0
-        color = "#c82333" if rc not in (0, 130) else "#1e7e34"
-        self._show(f"流程结束（返回码 {rc}）。"
-                   f"按 [A] 重跑，[1]-[7] 手动，[Q] 退出。", color)
+        if self._user_disabled:
+            self._show("已失能。按 [E] 使能清错，[A] 自动标零。",
+                       "#1e7e34")
+        else:
+            color = "#c82333" if rc not in (0, 130) else "#1e7e34"
+            self._show(f"流程结束（返回码 {rc}）。"
+                       f"按 [E] 使能，[A] 自动，[1]-[7] 手动，[Q] 退出。",
+                       color)
+        self._user_disabled = False
         mod.STOP.clear()
         self._set_controls_enabled(True)
         self._update_action_buttons()
