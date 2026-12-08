@@ -485,12 +485,11 @@ class HomeWorker(threading.Thread):
                 direction = 0
             ax = self.win.home_axis
             if ax not in ids:
-                ax = None
+                ax = 1          # 未选择关节时默认点动 J1，方便转水平仪
             if ax != selected:
-                if ax is not None:
-                    home_targets[ax] = bus.q.get(ax, 0.0)
+                home_targets[ax] = bus.q.get(ax, 0.0)
                 selected = ax
-            if ax is not None and direction:
+            if direction:
                 q_now = bus.q.get(ax, home_targets[ax])
                 home_targets[ax] += direction * JOG_SPEED * dt
                 if abs(home_targets[ax] - q_now) > JOG_LEAD:
@@ -807,8 +806,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.jog_stamp = 0.0
         for b in self.manual_btns:
             b.setEnabled(True)
-        self._show("已回零，整臂保持。\n按 [1]-[7] 选择关节，"
-                   "按住 [+]/[-] 点动；[Esc] 取消选择，[D] 失能。")
+        self._show("已回零，整臂保持。\n按 [1]-[7] 选择关节；"
+                   "未选择时 [+]/[-] 默认点动 J1；[Esc] 取消选择，[D] 失能。")
 
     def _manual_button(self, axis):
         if self.ui_mode == "HOME":
@@ -821,8 +820,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.jog_dir = 0
         self.jog_stamp = 0.0
         if axis is None:
-            self._show("已回零，整臂保持。\n按 [1]-[7] 选择关节，"
-                       "按住 [+]/[-] 点动；[D] 失能。")
+            self._show("已回零，整臂保持。\n未选择关节："
+                       "[+]/[-] 默认点动 J1；按 [1]-[7] 选择其它关节；[D] 失能。")
         else:
             self._show(f"已回零：J{axis} 点动\n"
                        f"按住 [+]/[-] 点动；[Esc] 取消选择，[D] 失能。")
@@ -970,11 +969,14 @@ class MainWindow(QtWidgets.QMainWindow):
                     f"({math.degrees(q):+.1f}°)\n"
                     f"拖动或按住 [+]/[-] 点动；按 [{self._manual_axis}] "
                     f"或 [Enter] 写零，按 [Esc] 放弃")
-        elif self.ui_mode == "HOME" and self.home_axis is not None:
-            q = bus.q.get(self.home_axis)
+        elif self.ui_mode == "HOME":
+            ax = self.home_axis if self.home_axis is not None else 1
+            q = bus.q.get(ax)
             if q is not None:
+                name = (f"J{ax}" if self.home_axis is not None
+                        else "J1（默认）")
                 self._show(
-                    f"已回零：J{self.home_axis} 当前角 q={q:+.4f} rad "
+                    f"已回零：{name} 当前角 q={q:+.4f} rad "
                     f"({math.degrees(q):+.1f}°)\n"
                     f"按住 [+]/[-] 点动；[Esc] 取消选择，[D] 失能。")
 
