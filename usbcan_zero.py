@@ -1420,6 +1420,10 @@ def run_axis(bus, axis, args):
 
 def _confirm_disable_prompt(bus, args, prompt):
     """等待人工确认失能；GUI 下等待期间仍持续发保持帧。"""
+    # 能走到这里说明运动已经停止（D/异常）。必须清掉 STOP：否则 GUI 的
+    # finish_hold 在等确认期间调 check_stop 会立刻再抛 KeyboardInterrupt，
+    # 工作线程直接崩掉、整臂失去保持帧。清掉后由 [D] 的确认事件决定失能。
+    STOP.clear()
     if UI is not None and hasattr(UI, "finish_hold"):
         UI.finish_hold(bus, prompt)
     elif not args.yes:

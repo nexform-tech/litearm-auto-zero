@@ -959,7 +959,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if self.worker is not None and self.worker.is_alive():
             mod.STOP.set()
-            self._show("正在停止（会失能整臂）…")
+            self._show("正在停止；稍后按 [D] 确认失能（期间保持使能）…")
         else:
             self._show("当前没有运行中的流程。")
 
