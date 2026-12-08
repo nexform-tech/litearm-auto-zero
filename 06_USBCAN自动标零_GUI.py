@@ -920,13 +920,22 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.ui_mode == "MANUAL":
             if ((len(text) == 1 and text == str(self._manual_axis))
                     or key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter)):
+                mod.log(f"按键 {self._key_name(key, raw)}："
+                        f"确认写入 J{self._manual_axis} 零点"
+                        f"（0xFE+0xAA）", "WARN")
                 self._box["cancel"] = False
                 self._ev.set()
-                self._set_mode("IDLE", "写零中…")
+                self._set_mode("IDLE", f"J{self._manual_axis} 写零中…")
             elif key == QtCore.Qt.Key_Escape:
+                mod.log(f"按键 Esc：放弃 J{self._manual_axis} 手动标零，"
+                        f"不写零", "WARN")
                 self._box["cancel"] = True
                 self._ev.set()
                 self._set_mode("IDLE", "已放弃，按 [A] 或 [1]-[7] 重新开始。")
+            else:
+                mod.log(f"按键 {self._key_name(key, raw)}："
+                        f"MANUAL J{self._manual_axis} 只接受同数字/"
+                        f"[Enter] 写零或 [Esc] 放弃，已忽略", "WARN")
             return
 
         if self.ui_mode == "FINISH":
@@ -948,13 +957,22 @@ class MainWindow(QtWidgets.QMainWindow):
 
         if self.ui_mode == "HOME":
             if len(text) == 1 and text in "1234567":
-                self._select_home_axis(int(text))
+                axis = int(text)
+                mod.log(f"按键 {text}：HOME 选中 J{axis}（仅点动，"
+                        f"HOME 不写零；写零请按 D 退出后重新进手动）",
+                        "INFO")
+                self._select_home_axis(axis)
             elif key == QtCore.Qt.Key_Escape:
+                mod.log("按键 Esc：取消 HOME 点动选择", "INFO")
                 self._select_home_axis(None)
             elif text == "d":
+                mod.log("按键 D：停止回零并失能", "WARN")
                 self._stop()
             elif text == "q":
                 self.close()
+            else:
+                mod.log(f"按键 {self._key_name(key, raw)}：HOME 只接受 "
+                        f"[1]-[7]/[+]/[-]/[Esc]/[D]/[Q]，已忽略", "WARN")
             return
 
         if text == "d":
