@@ -24,6 +24,8 @@ from PyQt5.QtCore import pyqtSignal, pyqtSlot
 
 import usbcan_zero as mod
 
+VERSION = "0.1.1"
+
 JOG_LEAD = 0.05      # 指令目标最多领先实测，避免堵转时出力过大
 JOG_DEADMAN = 0.5    # 秒；超过这么久没收到按键心跳就停
 JOG_STOP_DELAY = 0.08
@@ -693,7 +695,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.jog_dir = 0
         self.jog_stamp = 0.0
         self._mouse_jog_dir = 0
-        self.setWindowTitle("litearm 自动/手动标零")
+        self.setWindowTitle(f"litearm 自动/手动标零 v{VERSION}")
         self.resize(980, 720)
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
 
@@ -721,7 +723,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._build_ui()
         print(f"===== {time.strftime('%Y-%m-%d %H:%M:%S')} "
-              f"litearm-zero 启动 =====", flush=True)
+              f"litearm-zero v{VERSION} 启动 =====", flush=True)
         print(f"命令行：{' '.join(sys.argv)}", flush=True)
         print(f"工作目录：{os.getcwd()}", flush=True)
         if self.log_path:
@@ -1533,6 +1535,8 @@ class MainWindow(QtWidgets.QMainWindow):
 def main():
     ap = argparse.ArgumentParser(description="litearm 自动/手动标零（旧引擎）")
     ap.add_argument("--port", default="", help="预填 SLCAN 串口")
+    ap.add_argument("--version", action="version",
+                    version=f"litearm-zero {VERSION}")
     args = ap.parse_args()
 
     QtWidgets.QApplication.setAttribute(

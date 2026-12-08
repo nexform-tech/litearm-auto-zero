@@ -11,8 +11,8 @@ litearm-auto-zero 是 LITEARM 机械臂的标零工具。产线操作员在机�
 下载发布包，解压后启动 GUI：
 
 ```bash
-tar -xzf litearm-zero-v0.1.0-linux-x86_64.tar.gz
-cd litearm-zero-v0.1.0
+tar -xzf litearm-zero-v0.1.1-linux-x86_64.tar.gz
+cd litearm-zero-v0.1.1
 ./litearm-zero --port /dev/ttyACM0
 ```
 
