@@ -1072,6 +1072,16 @@ def clear_faults(bus, ids, retries=3):
                if bus.err.get(i) not in (0x0, 0x1, 0xD)]
         if not bad:
             return []
+        # 电机只在被点名时回报状态；t_mos/t_coil 可能还没收到过。
+        # 对过温码主动 0xCC 刷新一次，拿到当前温度再判断能不能清。
+        need_temp = [i for i in bad if bus.err.get(i) in (0xB, 0xC)]
+        for esc in need_temp:
+            bus.link.send(0x7FF, refresh_cmd(esc))
+        if need_temp:
+            deadline = time.monotonic() + 0.2
+            while time.monotonic() < deadline:
+                bus.poll(0)
+                time.sleep(0.01)
         for esc in bad:
             err = bus.err.get(esc)
             if err in (0xB, 0xC):

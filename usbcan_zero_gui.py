@@ -469,10 +469,11 @@ class HomeWorker(threading.Thread):
                 self.win.jog_dir = 0
                 out = self._check_range(bus, ids)
                 if out:
-                    mod.log("自动标零取消：" + self._range_text(out),
-                            "ERROR")
-                    self.win.sig_homed.emit()
-                    continue
+                    # 自动标零不依赖名义软限：逐轴撞硬限位重新定零，
+                    # 正是零点写偏时的修复手段，所以只提示不拒绝。
+                    mod.log("自动标零：以下轴超出名义软限，仍继续"
+                            "（会按硬限位重新定零）："
+                            + self._range_text(out, advice=False), "WARN")
                 for esc in ids:
                     bus.hold_targets[esc] = home_targets[esc]
                 mod.log("HOME 自动标零开始…", "OK")
@@ -594,15 +595,17 @@ class HomeWorker(threading.Thread):
                 out.append((esc, q, lo, hi))
         return out
 
-    def _range_text(self, out):
+    def _range_text(self, out, advice=True):
         parts = []
         for e, q, lo, hi in out:
             hint = ""
             if abs(abs(q) - math.pi) < 0.3:
-                hint = "（q≈±π，零点可能偏了 180°，按该轴数字键重新标零）"
+                hint = "（q≈±π：零点很可能写偏了 180°）"
             parts.append(f"J{e} q={q:+.3f} 超出软限 [{lo:+.3f},{hi:+.3f}]{hint}")
-        return ("; ".join(parts)
-                + "；先手动把该轴移回行程，或对该轴单独手动标零")
+        text = "; ".join(parts)
+        if advice:
+            text += "；先手动把该轴移回行程，或对该轴单独手动标零"
+        return text
 
     def _move_to_zero(self, bus, ids, t_next):
         o = self.opts
