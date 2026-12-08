@@ -13,9 +13,7 @@
 """
 
 import argparse
-import importlib.util
 import math
-import pathlib
 import sys
 import threading
 import time
@@ -23,20 +21,7 @@ import time
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import pyqtSignal, pyqtSlot
 
-HERE = pathlib.Path(__file__).resolve().parent
-CORE = HERE / "usbcan_zero.py"
-
-
-def load_core():
-    spec = importlib.util.spec_from_file_location(
-        "litearm_usbcan_zero_core", CORE)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-mod = load_core()
+import usbcan_zero as mod
 
 JOG_LEAD = 0.05      # 指令目标最多领先实测，避免堵转时出力过大
 JOG_DEADMAN = 0.5    # 秒；超过这么久没收到按键心跳就停
