@@ -470,15 +470,38 @@ class HomeWorker(threading.Thread):
                 break
             t_next = mod._tick(bus, t_next)
 
-        mod.log("回零完成，整臂保持 q≈0；托住后按 [D] 失能。", "OK")
+        mod.log("回零完成，整臂保持 q≈0；按 1-7 选轴可点动。", "OK")
         self.win.sig_homed.emit()
+        home_targets = {esc: 0.0 for esc in ids}
+        selected = None
+        t_prev = time.monotonic()
         while True:
             mod.check_stop()
+            now = time.monotonic()
+            dt = min(max(now - t_prev, 0.0), 0.05)
+            t_prev = now
+            direction = self.win.jog_dir
+            if direction and now - self.win.jog_stamp > JOG_DEADMAN:
+                direction = 0
+            ax = self.win.home_axis
+            if ax not in ids:
+                ax = None
+            if ax != selected:
+                if ax is not None:
+                    home_targets[ax] = bus.q.get(ax, 0.0)
+                selected = ax
+            if ax is not None and direction:
+                q_now = bus.q.get(ax, home_targets[ax])
+                home_targets[ax] += direction * JOG_SPEED * dt
+                if abs(home_targets[ax] - q_now) > JOG_LEAD:
+                    home_targets[ax] = q_now + direction * JOG_LEAD
+                lo, hi = mod.STOPS[ax]
+                home_targets[ax] = max(lo, min(hi, home_targets[ax]))
             bus.poll(0)
             bus.check_fresh()
             for esc in ids:
                 kp, kd = mod.HOLD_GAIN[esc]
-                bus.send_mit(esc, 0.0, 0.0, kp, kd, 0.0)
+                bus.send_mit(esc, home_targets[esc], 0.0, kp, kd, 0.0)
             t_next = mod._tick(bus, t_next)
 
 
@@ -496,6 +519,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._ev = None
         self._box = None
         self._manual_axis = None
+        self.home_axis = None
         self.jog_dir = 0
         self.jog_stamp = 0.0
         self.setWindowTitle("litearm 自动/手动标零")
@@ -587,7 +611,7 @@ class MainWindow(QtWidgets.QMainWindow):
             b = QtWidgets.QPushButton(f"J{i}")
             b.setFocusPolicy(QtCore.Qt.NoFocus)
             b.setToolTip(f"只失能 J{i}，人手推到目标位置后写零")
-            b.clicked.connect(lambda _=False, a=i: self._start_manual(a))
+            b.clicked.connect(lambda _=False, a=i: self._manual_button(a))
             manual_row.addWidget(b)
             self.manual_btns.append(b)
         manual_row.addStretch(1)
@@ -733,6 +757,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         opts = self._opts()
         mod.STOP.clear()
+        self.home_axis = None
         self._show("回零中…")
         mod.log("=" * 60)
         mod.log(f"回零：{port}，速度 {opts.v_seek:g} rad/s")
@@ -776,7 +801,32 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @pyqtSlot()
     def _on_homed(self):
-        self._show("已回零，整臂保持 q≈0；托住后按 [D] 失能。")
+        self.ui_mode = "HOME"
+        self.home_axis = None
+        self.jog_dir = 0
+        self.jog_stamp = 0.0
+        for b in self.manual_btns:
+            b.setEnabled(True)
+        self._show("已回零，整臂保持。\n按 [1]-[7] 选择关节，"
+                   "按住 [+]/[-] 点动；[Esc] 取消选择，[D] 失能。")
+
+    def _manual_button(self, axis):
+        if self.ui_mode == "HOME":
+            self._select_home_axis(axis)
+        else:
+            self._start_manual(axis)
+
+    def _select_home_axis(self, axis):
+        self.home_axis = axis
+        self.jog_dir = 0
+        self.jog_stamp = 0.0
+        if axis is None:
+            self._show("已回零，整臂保持。\n按 [1]-[7] 选择关节，"
+                       "按住 [+]/[-] 点动；[D] 失能。")
+        else:
+            self._show(f"已回零：J{axis} 点动\n"
+                       f"按住 [+]/[-] 点动；[Esc] 取消选择，[D] 失能。")
+        self.setFocus()
 
     @pyqtSlot(str, object, object)
     def _on_input(self, prompt, ev, box):
@@ -791,6 +841,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ui_mode = "IDLE"
         self._ev = None
         self._box = None
+        self.home_axis = None
         self.jog_dir = 0
         self._show(f"流程结束（返回码 {rc}）。"
                    f"按 [A] 重跑，[1]-[7] 手动，[Q] 退出。")
@@ -812,7 +863,7 @@ class MainWindow(QtWidgets.QMainWindow):
         key = event.key()
         raw = event.text()
         # 手动状态下按住 + / - 点动；自动重复只刷新死手心跳
-        if (self.ui_mode == "MANUAL"
+        if (self.ui_mode in ("MANUAL", "HOME")
                 and (raw in ("+", "=", "-")
                      or key in (QtCore.Qt.Key_Plus, QtCore.Qt.Key_Minus))):
             self.jog_dir = 1 if (raw in ("+", "=")
@@ -852,6 +903,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self._set_mode("IDLE", "处理中…")
             return
 
+        if self.ui_mode == "HOME":
+            if len(text) == 1 and text in "1234567":
+                self._select_home_axis(int(text))
+            elif key == QtCore.Qt.Key_Escape:
+                self._select_home_axis(None)
+            elif text == "d":
+                self._stop()
+            elif text == "q":
+                self.close()
+            return
+
         if text == "d":
             self._stop()
             return
@@ -874,7 +936,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if (raw in ("+", "=", "-")
                 or event.key() in (QtCore.Qt.Key_Plus,
                                    QtCore.Qt.Key_Minus)):
-            if self.ui_mode == "MANUAL":
+            if self.ui_mode in ("MANUAL", "HOME"):
                 self.jog_dir = 0
         super().keyReleaseEvent(event)
 
@@ -908,6 +970,13 @@ class MainWindow(QtWidgets.QMainWindow):
                     f"({math.degrees(q):+.1f}°)\n"
                     f"拖动或按住 [+]/[-] 点动；按 [{self._manual_axis}] "
                     f"或 [Enter] 写零，按 [Esc] 放弃")
+        elif self.ui_mode == "HOME" and self.home_axis is not None:
+            q = bus.q.get(self.home_axis)
+            if q is not None:
+                self._show(
+                    f"已回零：J{self.home_axis} 当前角 q={q:+.4f} rad "
+                    f"({math.degrees(q):+.1f}°)\n"
+                    f"按住 [+]/[-] 点动；[Esc] 取消选择，[D] 失能。")
 
     # ── 日志 / 关窗 ──
     def append_log(self, text):
