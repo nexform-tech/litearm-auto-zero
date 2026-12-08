@@ -490,6 +490,27 @@ class HomeWorker(threading.Thread):
             if ax != selected:
                 home_targets[ax] = bus.q.get(ax, 0.0)
                 selected = ax
+            if direction and bus.err.get(ax) != 0x1:
+                # 失能状态按 +/-：先把目标轴使能，再转动
+                for esc in ids:
+                    bus.hold_targets[esc] = home_targets[esc]
+                bus.hold_targets[ax] = bus.q.get(ax, 0.0)
+                mod.log(f"J{ax} 未使能，先使能再点动…", "WARN")
+                try:
+                    ok = bus.enable_axis(ax)
+                except Exception as exc:        # noqa: BLE001
+                    mod.log(f"J{ax} 点动前使能失败：{exc}", "ERROR")
+                    ok = False
+                if not ok:
+                    mod.log(f"J{ax} 点动前使能失败", "ERROR")
+                    self.win.jog_dir = 0
+                    direction = 0
+                else:
+                    home_targets[ax] = bus.q.get(ax, 0.0)
+                if (direction
+                        and time.monotonic() - self.win.jog_stamp
+                        > JOG_DEADMAN):
+                    direction = 0
             if direction:
                 q_now = bus.q.get(ax, home_targets[ax])
                 home_targets[ax] += direction * jog_speed * dt
