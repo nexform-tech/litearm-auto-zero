@@ -174,106 +174,6 @@ class QtUi:
         return True
 
 
-class AutoWorker(threading.Thread):
-    def __init__(self, win, port, axes, opts):
-        super().__init__(daemon=True)
-        self.win = win
-        self.port = port
-        self.axes = axes
-        self.opts = opts
-        self.link = None
-        self.bus = None
-
-    def run(self):
-        rc = 2
-        try:
-            rc = self._run()
-        except KeyboardInterrupt:
-            mod.log("已停止。", "WARN")
-            if self.bus is not None and self.bus.controlling:
-                try:
-                    mod._disable_with_prompt(self.bus, self.opts)
-                except Exception:                # noqa: BLE001
-                    pass
-            rc = 130
-        except Exception as exc:                 # noqa: BLE001
-            mod.log(f"{exc.__class__.__name__}: {exc}", "ERROR")
-            if self.bus is not None and self.bus.controlling:
-                try:
-                    mod._disable_with_prompt(self.bus, self.opts)
-                except Exception:                # noqa: BLE001
-                    pass
-            rc = 2
-        finally:
-            if self.link is not None:
-                try:
-                    self.link.close()
-                except Exception:                # noqa: BLE001
-                    pass
-            self.win.sig_done.emit(rc)
-
-    def _run(self):
-        o = self.opts
-        link = mod.SlcanLink(self.port, o.bitrate, o.serial_baud)
-        link.open()
-        self.link = link
-        mod.log(f"已打开 {self.port}（{o.bitrate}）", "OK")
-        ids = [1, 2, 3, 4, 5, 6, 7]
-        models = dict(mod.DEFAULT_MODELS)
-        bus = mod.ArmBus(link, ids, models, o.hz)
-        self.bus = bus
-        states = mod.read_states(link, ids, models, o.timeout, retries=4)
-        mod.print_states(states, ids, models)
-        missing = [i for i in ids if i not in states]
-        if missing:
-            names = ", ".join(f"J{i}" for i in missing)
-            if len(missing) == len(ids):
-                raise RuntimeError(
-                    "全部轴无反馈：检查电机电源/急停/CAN 线/终端电阻")
-            raise RuntimeError(
-                f"读不到 {names}：检查该轴电源/接线（其余轴正常）")
-        bus.q = {i: states[i]["q"] for i in states}
-        bus.err = {i: states[i]["err"] for i in states}
-        bus.t_rx = {i: time.monotonic() for i in states}
-
-        ok, changed = mod.handle_enabled_axes(bus, o)
-        if not ok:
-            raise RuntimeError("整臂已使能且未失能，中止")
-        if changed:
-            states = mod.read_states(link, ids, models, o.timeout, retries=3)
-            if len(states) < len(ids):
-                raise RuntimeError("失能后状态读取不全")
-            bus.q = {i: states[i]["q"] for i in states}
-            bus.err = {i: states[i]["err"] for i in states}
-            bus.t_rx = {i: time.monotonic() for i in states}
-
-        bad = mod.auto_clear_before_safety(bus, states, ids)
-        if bad and not o.takeover:
-            for esc, reason in bad:
-                mod.log(f"J{esc}：{reason}", "ERROR")
-            raise RuntimeError("安全前置检查未通过，未做任何运动")
-        bus.latch_hold()
-        if not bus.ensure_enabled():
-            raise RuntimeError("整臂使能未确认（7 轴 err 未全为 1）")
-        mod.log("整臂已使能并锁定当前位姿持位。", "OK")
-
-        results = {}
-        hard_fail = False
-        for axis in self.axes:
-            rc = mod.run_axis(bus, axis, o)
-            results[axis] = rc
-            if rc == 2:
-                hard_fail = True
-                break
-
-        mod._finish_hold(bus, o)
-        if hard_fail:
-            return 2
-        if any(rc == 1 for rc in results.values()):
-            return 1
-        return 0
-
-
 class ManualWorker(threading.Thread):
     def __init__(self, win, port, axis, opts):
         super().__init__(daemon=True)
@@ -362,13 +262,15 @@ class ManualWorker(threading.Thread):
 
 
 class HomeWorker(threading.Thread):
-    def __init__(self, win, port, opts, axes=None, home_move=True):
+    def __init__(self, win, port, opts, axes=None, home_move=True,
+                 auto_start=False):
         super().__init__(daemon=True)
         self.win = win
         self.port = port
         self.opts = opts
         self.axes = list(axes or [7, 6, 5, 4, 3, 2, 1])
         self.home_move = home_move
+        self.auto_start = auto_start
         self.link = None
         self.bus = None
 
@@ -455,10 +357,14 @@ class HomeWorker(threading.Thread):
             mod.log("回零完成，整臂保持 q≈0。", "OK")
         else:
             home_targets = {esc: bus.q.get(esc, 0.0) for esc in ids}
-            mod.log("已使能清错，整臂保持当前位姿。", "OK")
+            mod.log("整臂已使能并保持当前位姿。", "OK")
         for esc in ids:
             bus.hold_targets[esc] = home_targets[esc]
         self.win.sig_homed.emit()
+        if self.auto_start:
+            # IDLE 按 A：整臂使能后直接跑自动标零，跑完留在 HOME 会话，
+            # +/− 点动、选轴、写零、回零都还能用，不会弹“等待失能确认”。
+            home_targets = self._run_auto(bus, ids, home_targets)
         selected = None
         t_prev = time.monotonic()
         jog_speed = float(o.v_seek)
@@ -467,34 +373,7 @@ class HomeWorker(threading.Thread):
             if self.win.home_auto:
                 self.win.home_auto = False
                 self.win.jog_dir = 0
-                out = self._check_range(bus, ids)
-                if out:
-                    # 自动标零不依赖名义软限：逐轴撞硬限位重新定零，
-                    # 正是零点写偏时的修复手段，所以只提示不拒绝。
-                    mod.log("自动标零：以下轴超出名义软限，仍继续"
-                            "（会按硬限位重新定零）："
-                            + self._range_text(out, advice=False), "WARN")
-                for esc in ids:
-                    bus.hold_targets[esc] = home_targets[esc]
-                mod.log("HOME 自动标零开始…", "OK")
-                results = {}
-                try:
-                    for axis in self.axes:
-                        rc = mod.run_axis(bus, axis, self.opts)
-                        results[axis] = rc
-                        if rc == 2:
-                            break
-                except KeyboardInterrupt:
-                    raise
-                except Exception as exc:        # noqa: BLE001
-                    mod.log(f"自动标零异常：{exc}", "ERROR")
-                home_targets = {esc: bus.q.get(esc, 0.0) for esc in ids}
-                for esc in ids:
-                    bus.hold_targets[esc] = home_targets[esc]
-                summary = "  ".join(
-                    f"J{a}={r}" for a, r in sorted(results.items()))
-                mod.log(f"自动标零结束：{summary}", "WARN")
-                self.win.sig_homed.emit()
+                home_targets = self._run_auto(bus, ids, home_targets)
                 selected = None
                 t_prev = time.monotonic()
                 continue
@@ -607,6 +486,42 @@ class HomeWorker(threading.Thread):
             text += "；先手动把该轴移回行程，或对该轴单独手动标零"
         return text
 
+    def _run_auto(self, bus, ids, home_targets):
+        """整臂自动标零；整臂必须已使能持位。返回新的保持目标。"""
+        self.win.auto_busy = True
+        try:
+            out = self._check_range(bus, ids)
+            if out:
+                # 自动标零不依赖名义软限：逐轴撞硬限位重新定零，
+                # 正是零点写偏时的修复手段，所以只提示不拒绝。
+                mod.log("自动标零：以下轴超出名义软限，仍继续"
+                        "（会按硬限位重新定零）："
+                        + self._range_text(out, advice=False), "WARN")
+            for esc in ids:
+                bus.hold_targets[esc] = home_targets[esc]
+            mod.log("自动标零开始…", "OK")
+            results = {}
+            try:
+                for axis in self.axes:
+                    rc = mod.run_axis(bus, axis, self.opts)
+                    results[axis] = rc
+                    if rc == 2:
+                        break
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:        # noqa: BLE001
+                mod.log(f"自动标零异常：{exc}", "ERROR")
+            home_targets = {esc: bus.q.get(esc, 0.0) for esc in ids}
+            for esc in ids:
+                bus.hold_targets[esc] = home_targets[esc]
+            summary = "  ".join(
+                f"J{a}={r}" for a, r in sorted(results.items()))
+            mod.log(f"自动标零结束：{summary}", "WARN")
+            self.win.sig_homed.emit()
+            return home_targets
+        finally:
+            self.win.auto_busy = False
+
     def _move_to_zero(self, bus, ids, t_next):
         o = self.opts
         targets = {esc: bus.q.get(esc, 0.0) for esc in ids}
@@ -687,6 +602,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.home_write = None
         self.home_auto = False
         self.home_home = False
+        self.auto_busy = False
         self.jog_dir = 0
         self.jog_stamp = 0.0
         self._mouse_jog_dir = 0
@@ -921,11 +837,16 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         opts = self._opts()
         mod.STOP.clear()
+        self.home_axis = None
+        self.home_write = None
+        self.home_auto = False
+        self.home_home = False
         self._show("自动标零启动…")
         mod.log("=" * 60)
         mod.log(f"自动：串口 {port}，轴 {axes}，"
                 f"{opts.hz:g}Hz，速度 {opts.v_seek:g} rad/s")
-        self.worker = AutoWorker(self, port, axes, opts)
+        self.worker = HomeWorker(self, port, opts, axes=axes,
+                                 home_move=False, auto_start=True)
         self.worker.start()
         self._set_controls_enabled(False)
         self._update_action_buttons()
@@ -1006,6 +927,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setFocus()
 
     def _auto_button(self):
+        if self.auto_busy:
+            mod.log("鼠标/按钮 [自动]：自动标零进行中，已忽略", "WARN")
+            return
         if (self.ui_mode == "HOME"
                 and self.worker is not None and self.worker.is_alive()):
             self.home_auto = True
@@ -1016,6 +940,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._start_auto()
 
     def _home_button(self):
+        if self.auto_busy:
+            mod.log("鼠标/按钮 [回零]：自动标零进行中，已忽略", "WARN")
+            return
         if (self.ui_mode == "HOME"
                 and self.worker is not None and self.worker.is_alive()):
             self.home_home = True
@@ -1107,6 +1034,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setFocus()
 
     def _home_confirm_zero(self, axis, key_name):
+        if self.auto_busy:
+            mod.log(f"{key_name}：自动标零进行中，写零已忽略", "WARN")
+            return
         if self.home_write is not None:
             mod.log(f"HOME 写零 J{self.home_write} 进行中，忽略 "
                     f"{key_name}（J{axis}）", "WARN")
@@ -1135,6 +1065,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.home_write = None
         self.home_auto = False
         self.home_home = False
+        self.auto_busy = False
         self.jog_dir = 0
         color = "#c82333" if rc not in (0, 130) else "#1e7e34"
         self._show(f"流程结束（返回码 {rc}）。"
@@ -1160,6 +1091,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.jog_dir = 0
 
     def _jog_button_pressed(self, direction):
+        if self.auto_busy:
+            mod.log("鼠标点动：自动标零进行中，已忽略", "WARN")
+            return
         if self.ui_mode not in ("MANUAL", "HOME"):
             mod.log("鼠标点动：当前状态不支持", "WARN")
             return
@@ -1274,6 +1208,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         if self.ui_mode == "HOME":
+            if self.auto_busy and text not in ("d", "q"):
+                mod.log(f"按键 {self._key_name(key, raw)}：自动标零进行中，"
+                        f"已忽略（[D] 停止）", "WARN")
+                return
             if len(text) == 1 and text in "1234567":
                 axis = int(text)
                 if self.home_axis == axis:
