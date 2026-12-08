@@ -490,6 +490,18 @@ class HomeWorker(threading.Thread):
         jog_speed = float(o.v_seek)
         while True:
             mod.check_stop()
+            write_ax = self.win.home_write
+            if write_ax is not None and write_ax in ids:
+                self.win.home_write = None
+                self.win.jog_dir = 0
+                result = self._write_zero_home(bus, int(write_ax),
+                                               home_targets, ids)
+                self.win.sig_home_zero.emit(int(write_ax), result)
+                selected = None
+                t_prev = time.monotonic()
+                continue
+            if write_ax is not None:
+                self.win.home_write = None
             now = time.monotonic()
             dt = min(max(now - t_prev, 0.0), 0.05)
             t_prev = now
@@ -538,11 +550,48 @@ class HomeWorker(threading.Thread):
             t_next = mod._tick(bus, t_next)
 
 
+    def _write_zero_home(self, bus, axis, home_targets, ids):
+        for esc in ids:
+            bus.hold_targets[esc] = home_targets[esc]
+        bus.hold_targets[axis] = bus.q.get(axis, 0.0)
+        mod.log(f"HOME 写零 J{axis}：只失能该轴…", "WARN")
+        bus.disable_axis(axis)
+        # 只等 50ms，减少重力关节在写零前下垂
+        deadline = time.monotonic() + 0.05
+        while time.monotonic() < deadline:
+            bus.poll(0)
+            bus.hold_except(axis, seconds=0.02, check=False)
+            if bus.err.get(axis) in (0x0, 0xD):
+                break
+        if bus.err.get(axis) == 0x1:
+            mod.log(f"HOME 写零 J{axis}：失能失败", "ERROR")
+            return "FAIL"
+        alive, ack = mod.set_zero_and_save(bus, axis)
+        if not alive:
+            mod.log(f"HOME 写零 J{axis}：0xFE/0xAA 无应答", "ERROR")
+            home_targets[axis] = bus.q.get(axis, 0.0)
+            return "FAIL"
+        home_targets[axis] = 0.0
+        for esc in ids:
+            bus.hold_targets[esc] = home_targets[esc]
+        if not bus.enable_axis(axis):
+            mod.log(f"HOME 写零 J{axis}：重新使能失败", "ERROR")
+            return "FAIL"
+        bus.hold_except(None, seconds=0.5, check=False)
+        q = bus.q.get(axis)
+        if q is not None and abs(q) <= mod.VERIFY_TOL:
+            mod.log(f"HOME 写零 J{axis} 成功，q={q:+.4f}", "OK")
+            return "OK"
+        mod.log(f"HOME 写零 J{axis} 后 q 超差：{q}", "WARN")
+        return "WARN"
+
+
 class MainWindow(QtWidgets.QMainWindow):
     sig_input = pyqtSignal(str, object, object)
     sig_manual = pyqtSignal(int, object, object)
     sig_finish = pyqtSignal(str, object, object)
     sig_homed = pyqtSignal()
+    sig_home_zero = pyqtSignal(int, str)
     sig_done = pyqtSignal(int)
 
     def __init__(self, port=""):
@@ -553,6 +602,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._box = None
         self._manual_axis = None
         self.home_axis = None
+        self.home_write = None
         self.jog_dir = 0
         self.jog_stamp = 0.0
         self.setWindowTitle("litearm 自动/手动标零")
@@ -573,6 +623,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sig_manual.connect(self._on_manual)
         self.sig_finish.connect(self._on_finish)
         self.sig_homed.connect(self._on_homed)
+        self.sig_home_zero.connect(self._on_home_zero)
         self.sig_done.connect(self._on_done)
 
         self._timer = QtCore.QTimer(self)
@@ -834,16 +885,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self._box = box
         self._show(f"{prompt}\n托住/支撑后按 [D] 失能整臂")
 
+    @pyqtSlot(int, str)
+    def _on_home_zero(self, axis, result):
+        color = "#1e7e34" if result == "OK" else "#c82333"
+        self._show(f"HOME：J{axis} 写零结果 {result}。\n"
+                   f"继续 [+]/[-] 点动，[D] 失能。", color)
+        self.setFocus()
+
     @pyqtSlot()
     def _on_homed(self):
         self.ui_mode = "HOME"
         self.home_axis = None
+        self.home_write = None
         self.jog_dir = 0
         self.jog_stamp = 0.0
         for b in self.manual_btns:
             b.setEnabled(True)
-        self._show("已回零，整臂保持。\n按 [1]-[7] 选择关节；"
-                   "未选择时 [+]/[-] 默认点动 J1；[Esc] 取消选择，[D] 失能。")
+        self._show("已回零，整臂保持。\n按 [1]-[7] 选关节，"
+                   "同数字/[Enter] 写零；[+]/[-] 点动，[D] 失能。")
 
     def _manual_button(self, axis):
         if self.ui_mode == "HOME":
@@ -857,11 +916,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.jog_stamp = 0.0
         if axis is None:
             self._show("已回零，整臂保持。\n未选择关节："
-                       "[+]/[-] 默认点动 J1；按 [1]-[7] 选择其它关节；[D] 失能。")
+                       "[+]/[-] 默认点动 J1，[Enter] 写零 J1；"
+                       "[1]-[7] 选择其它关节；[D] 失能。")
         else:
-            self._show(f"已回零：J{axis} 点动\n"
-                       f"按住 [+]/[-] 点动；[Esc] 取消选择，[D] 失能。")
+            self._show(f"已回零：J{axis}\n"
+                       f"同数字/[Enter] 写零；[+]/[-] 点动；"
+                       f"[Esc] 取消选择，[D] 失能。")
         self.setFocus()
+
+    def _home_confirm_zero(self, axis, key_name):
+        if self.home_write is not None:
+            mod.log(f"HOME 写零 J{self.home_write} 进行中，忽略 "
+                    f"{key_name}（J{axis}）", "WARN")
+            return
+        self.home_write = axis
+        self.jog_dir = 0
+        mod.log(f"按键 {key_name}：确认写入 J{axis} 零点"
+                f"（0xFE+0xAA）", "WARN")
+        self._show(f"HOME：J{axis} 写零中…")
 
     @pyqtSlot(str, object, object)
     def _on_input(self, prompt, ev, box):
@@ -877,6 +949,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._ev = None
         self._box = None
         self.home_axis = None
+        self.home_write = None
         self.jog_dir = 0
         color = "#c82333" if rc not in (0, 130) else "#1e7e34"
         self._show(f"流程结束（返回码 {rc}）。"
@@ -958,10 +1031,15 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.ui_mode == "HOME":
             if len(text) == 1 and text in "1234567":
                 axis = int(text)
-                mod.log(f"按键 {text}：HOME 选中 J{axis}（仅点动，"
-                        f"HOME 不写零；写零请按 D 退出后重新进手动）",
-                        "INFO")
-                self._select_home_axis(axis)
+                if self.home_axis == axis:
+                    self._home_confirm_zero(axis, text)
+                else:
+                    mod.log(f"按键 {text}：HOME 选中 J{axis}；"
+                            f"同数字/[Enter] 写零", "INFO")
+                    self._select_home_axis(axis)
+            elif key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+                ax = self.home_axis if self.home_axis is not None else 1
+                self._home_confirm_zero(ax, "Enter")
             elif key == QtCore.Qt.Key_Escape:
                 mod.log("按键 Esc：取消 HOME 点动选择", "INFO")
                 self._select_home_axis(None)
@@ -972,7 +1050,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.close()
             else:
                 mod.log(f"按键 {self._key_name(key, raw)}：HOME 只接受 "
-                        f"[1]-[7]/[+]/[-]/[Esc]/[D]/[Q]，已忽略", "WARN")
+                        f"[1]-[7]/[+]/[-]/[Enter]/[Esc]/[D]/[Q]，已忽略",
+                        "WARN")
             return
 
         if text == "d":
@@ -1016,8 +1095,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     f"[Esc] 放弃")
         if self.ui_mode == "HOME":
             ax = self.home_axis if self.home_axis is not None else "1(默认)"
-            return (f"HOME J{ax}：[1]-[7] 选轴，[+]/[-] 点动，"
-                    f"[Esc] 取消，[D] 失能")
+            return (f"HOME J{ax}：[1]-[7] 选轴，同数字/[Enter] 写零，"
+                    f"[+]/[-] 点动，[Esc] 取消，[D] 失能")
         if self.ui_mode == "FINISH":
             return "等待失能确认：按 [D]"
         if self.ui_mode == "DISABLE":
@@ -1076,7 +1155,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._show(
                     f"已回零：{name} 当前角 q={q:+.4f} rad "
                     f"({math.degrees(q):+.1f}°)\n"
-                    f"按住 [+]/[-] 点动；[Esc] 取消选择，[D] 失能。")
+                    f"同数字/[Enter] 写零；[+]/[-] 点动；"
+                    f"[Esc] 取消选择，[D] 失能。")
 
     # ── 日志 / 关窗 ──
     def append_log(self, text):
