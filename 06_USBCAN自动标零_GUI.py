@@ -38,7 +38,6 @@ def load_core():
 
 mod = load_core()
 
-JOG_SPEED = 0.1      # rad/s
 JOG_LEAD = 0.05      # 指令目标最多领先实测，避免堵转时出力过大
 JOG_DEADMAN = 0.5    # 秒；超过这么久没收到按键心跳就停
 JOG_STOP_DELAY = 0.08
@@ -89,6 +88,7 @@ class QtUi:
         jog_target = 0.0
         jog_zero_since = None
         last = time.monotonic()
+        jog_speed = float(self.win.spin_v.value())
 
         def hold_others():
             for esc in bus.ids:
@@ -138,7 +138,7 @@ class QtUi:
                         jog_target = bus.q.get(exclude, 0.0)
                 if jog_active and direction:
                     q_now = bus.q.get(exclude, jog_target)
-                    jog_target += direction * JOG_SPEED * dt
+                    jog_target += direction * jog_speed * dt
                     if abs(jog_target - q_now) > JOG_LEAD:
                         jog_target = q_now + direction * JOG_LEAD
                     lo, hi = mod.STOPS[exclude]
@@ -475,6 +475,7 @@ class HomeWorker(threading.Thread):
         home_targets = {esc: 0.0 for esc in ids}
         selected = None
         t_prev = time.monotonic()
+        jog_speed = float(o.v_seek)
         while True:
             mod.check_stop()
             now = time.monotonic()
@@ -491,7 +492,7 @@ class HomeWorker(threading.Thread):
                 selected = ax
             if direction:
                 q_now = bus.q.get(ax, home_targets[ax])
-                home_targets[ax] += direction * JOG_SPEED * dt
+                home_targets[ax] += direction * jog_speed * dt
                 if abs(home_targets[ax] - q_now) > JOG_LEAD:
                     home_targets[ax] = q_now + direction * JOG_LEAD
                 lo, hi = mod.STOPS[ax]
