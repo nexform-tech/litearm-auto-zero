@@ -362,11 +362,13 @@ class ManualWorker(threading.Thread):
 
 
 class HomeWorker(threading.Thread):
-    def __init__(self, win, port, opts):
+    def __init__(self, win, port, opts, axes=None, home_move=True):
         super().__init__(daemon=True)
         self.win = win
         self.port = port
         self.opts = opts
+        self.axes = list(axes or [7, 6, 5, 4, 3, 2, 1])
+        self.home_move = home_move
         self.link = None
         self.bus = None
 
@@ -441,40 +443,78 @@ class HomeWorker(threading.Thread):
         bus.latch_hold()
         if not bus.ensure_enabled():
             raise RuntimeError("整臂使能未确认（7 轴 err 未全为 1）")
-        mod.log(f"整臂已使能，开始回零（速度 {o.v_seek:.2f} rad/s）…", "OK")
-
-        targets = {esc: bus.q[esc] for esc in ids}
-        t_prev = time.monotonic()
         t_next = time.monotonic()
-        while True:
-            mod.check_stop()
-            now = time.monotonic()
-            dt = min(max(now - t_prev, 0.0), 0.05)
-            t_prev = now
-            done = True
-            for esc in ids:
-                step = o.v_seek * dt
-                d = -targets[esc]
-                targets[esc] += max(-step, min(step, d))
-                if abs(targets[esc]) > 1e-3:
-                    done = False
-            bus.poll(0)
-            bus.check_fresh()
-            for esc in ids:
-                kp, kd = mod.HOLD_GAIN[esc]
-                bus.send_mit(esc, targets[esc], 0.0, kp, kd, 0.0)
-            if done:
-                break
-            t_next = mod._tick(bus, t_next)
-
-        mod.log("回零完成，整臂保持 q≈0；按 1-7 选轴可点动。", "OK")
+        if self.home_move:
+            out = self._check_range(bus, ids)
+            if out:
+                raise RuntimeError("无法回零：" + self._range_text(out))
+            mod.log(f"整臂已使能，开始回零（速度 {o.v_seek:.2f} rad/s）…",
+                    "OK")
+            t_next = self._move_to_zero(bus, ids, t_next)
+            home_targets = {esc: 0.0 for esc in ids}
+            mod.log("回零完成，整臂保持 q≈0。", "OK")
+        else:
+            home_targets = {esc: bus.q.get(esc, 0.0) for esc in ids}
+            mod.log("已使能清错，整臂保持当前位姿。", "OK")
+        for esc in ids:
+            bus.hold_targets[esc] = home_targets[esc]
         self.win.sig_homed.emit()
-        home_targets = {esc: 0.0 for esc in ids}
         selected = None
         t_prev = time.monotonic()
         jog_speed = float(o.v_seek)
         while True:
             mod.check_stop()
+            if self.win.home_auto:
+                self.win.home_auto = False
+                self.win.jog_dir = 0
+                out = self._check_range(bus, ids)
+                if out:
+                    mod.log("自动标零取消：" + self._range_text(out),
+                            "ERROR")
+                    self.win.sig_homed.emit()
+                    continue
+                for esc in ids:
+                    bus.hold_targets[esc] = home_targets[esc]
+                mod.log("HOME 自动标零开始…", "OK")
+                results = {}
+                try:
+                    for axis in self.axes:
+                        rc = mod.run_axis(bus, axis, self.opts)
+                        results[axis] = rc
+                        if rc == 2:
+                            break
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:        # noqa: BLE001
+                    mod.log(f"自动标零异常：{exc}", "ERROR")
+                home_targets = {esc: bus.q.get(esc, 0.0) for esc in ids}
+                for esc in ids:
+                    bus.hold_targets[esc] = home_targets[esc]
+                summary = "  ".join(
+                    f"J{a}={r}" for a, r in sorted(results.items()))
+                mod.log(f"自动标零结束：{summary}", "WARN")
+                self.win.sig_homed.emit()
+                selected = None
+                t_prev = time.monotonic()
+                continue
+            if self.win.home_home:
+                self.win.home_home = False
+                self.win.jog_dir = 0
+                out = self._check_range(bus, ids)
+                if out:
+                    mod.log("回零取消：" + self._range_text(out), "ERROR")
+                    self.win.sig_homed.emit()
+                    continue
+                mod.log(f"HOME 回零开始（速度 {o.v_seek:g} rad/s）…", "OK")
+                t_next = self._move_to_zero(bus, ids, t_next)
+                home_targets = {esc: 0.0 for esc in ids}
+                for esc in ids:
+                    bus.hold_targets[esc] = 0.0
+                self.win.sig_homed.emit()
+                mod.log("回零完成，整臂保持 q≈0。", "OK")
+                selected = None
+                t_prev = time.monotonic()
+                continue
             write_ax = self.win.home_write
             if write_ax is not None and write_ax in ids:
                 self.win.home_write = None
@@ -499,6 +539,13 @@ class HomeWorker(threading.Thread):
             if ax != selected:
                 home_targets[ax] = bus.q.get(ax, 0.0)
                 selected = ax
+                lo, hi = mod.STOPS[ax]
+                q0 = home_targets[ax]
+                if q0 < lo - 0.2 or q0 > hi + 0.2:
+                    mod.log(
+                        f"J{ax} q={q0:+.3f} 超出软限 "
+                        f"[{lo:+.3f},{hi:+.3f}]；点动不夹限，"
+                        f"请朝行程内点动", "WARN")
             if direction and bus.err.get(ax) != 0x1:
                 # 失能状态按 +/-：先把目标轴使能，再转动
                 for esc in ids:
@@ -526,7 +573,8 @@ class HomeWorker(threading.Thread):
                 if abs(home_targets[ax] - q_now) > JOG_LEAD:
                     home_targets[ax] = q_now + direction * JOG_LEAD
                 lo, hi = mod.STOPS[ax]
-                home_targets[ax] = max(lo, min(hi, home_targets[ax]))
+                if lo <= q_now <= hi:
+                    home_targets[ax] = max(lo, min(hi, home_targets[ax]))
             bus.poll(0)
             bus.check_fresh()
             for esc in ids:
@@ -534,6 +582,48 @@ class HomeWorker(threading.Thread):
                 bus.send_mit(esc, home_targets[esc], 0.0, kp, kd, 0.0)
             t_next = mod._tick(bus, t_next)
 
+
+    def _check_range(self, bus, ids):
+        out = []
+        for esc in ids:
+            q = bus.q.get(esc)
+            if q is None:
+                continue
+            lo, hi = mod.STOPS[esc]
+            if q < lo - 0.2 or q > hi + 0.2:
+                out.append((esc, q, lo, hi))
+        return out
+
+    def _range_text(self, out):
+        return ("; ".join(
+            f"J{e} q={q:+.3f} 超出软限 [{lo:+.3f},{hi:+.3f}]"
+            for e, q, lo, hi in out)
+            + "；先断电/手动把该轴移回行程，或对该轴单独手动标零")
+
+    def _move_to_zero(self, bus, ids, t_next):
+        o = self.opts
+        targets = {esc: bus.q.get(esc, 0.0) for esc in ids}
+        t_prev = time.monotonic()
+        while True:
+            mod.check_stop()
+            now = time.monotonic()
+            dt = min(max(now - t_prev, 0.0), 0.05)
+            t_prev = now
+            done = True
+            for esc in ids:
+                step = o.v_seek * dt
+                d = -targets[esc]
+                targets[esc] += max(-step, min(step, d))
+                if abs(targets[esc]) > 1e-3:
+                    done = False
+            bus.poll(0)
+            bus.check_fresh()
+            for esc in ids:
+                kp, kd = mod.HOLD_GAIN[esc]
+                bus.send_mit(esc, targets[esc], 0.0, kp, kd, 0.0)
+            if done:
+                return t_next
+            t_next = mod._tick(bus, t_next)
 
     def _write_zero_home(self, bus, axis, home_targets, ids):
         for esc in ids:
@@ -588,6 +678,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._manual_axis = None
         self.home_axis = None
         self.home_write = None
+        self.home_auto = False
+        self.home_home = False
         self.jog_dir = 0
         self.jog_stamp = 0.0
         self._mouse_jog_dir = 0
@@ -628,9 +720,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cb_port.setCurrentIndex(idx)
         self.setFocus()
         self.lbl_prompt.setText(
-            "就绪：按 [A] 自动标零；按 [1]-[7] 手动标零；"
-            "按 [H] 回零；按 [Q] 退出。")
-        mod.log("就绪：A 自动 / 1-7 手动 / H 回零 / Q 退出。", "INFO")
+            "就绪：按 [E] 使能清错；按 [A] 自动标零；"
+            "按 [1]-[7] 手动标零；按 [H] 回零；按 [Q] 退出。")
+        mod.log("就绪：E 使能清错 / A 自动 / 1-7 手动 / H 回零 / Q 退出。",
+                "INFO")
 
     def _build_ui(self):
         central = QtWidgets.QWidget(self)
@@ -645,11 +738,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cb_port.setMinimumWidth(300)
         top.addWidget(self.cb_port, 2)
         self.btn_scan = QtWidgets.QPushButton("刷新")
+        self.btn_enable = QtWidgets.QPushButton("[E] 使能清错")
         self.btn_auto = QtWidgets.QPushButton("[A] 自动标零")
         self.btn_home = QtWidgets.QPushButton("[H] 回零")
         self.btn_disable = QtWidgets.QPushButton("[D] 失能")
-        for b in (self.btn_scan, self.btn_auto, self.btn_home,
-                  self.btn_disable):
+        for b in (self.btn_scan, self.btn_enable, self.btn_auto,
+                  self.btn_home, self.btn_disable):
             b.setFocusPolicy(QtCore.Qt.NoFocus)
             top.addWidget(b)
         root.addLayout(top)
@@ -746,8 +840,9 @@ class MainWindow(QtWidgets.QMainWindow):
         root.addWidget(self.lbl_status)
 
         self.btn_scan.clicked.connect(self._scan_ports)
-        self.btn_auto.clicked.connect(self._start_auto)
-        self.btn_home.clicked.connect(self._start_home)
+        self.btn_enable.clicked.connect(self._start_enable)
+        self.btn_auto.clicked.connect(self._auto_button)
+        self.btn_home.clicked.connect(self._home_button)
         self.btn_disable.clicked.connect(self._stop)
         self.btn_jog_plus.pressed.connect(
             lambda: self._jog_button_pressed(+1))
@@ -854,17 +949,74 @@ class MainWindow(QtWidgets.QMainWindow):
         if not port:
             self._show("请选择/输入 SLCAN 串口。")
             return
+        try:
+            axes = self._parse_axes()
+        except ValueError as exc:
+            self._show(str(exc))
+            return
         opts = self._opts()
         mod.STOP.clear()
         self.home_axis = None
+        self.home_write = None
+        self.home_auto = False
+        self.home_home = False
         self._show("回零中…")
         mod.log("=" * 60)
         mod.log(f"回零：{port}，速度 {opts.v_seek:g} rad/s")
-        self.worker = HomeWorker(self, port, opts)
+        self.worker = HomeWorker(self, port, opts, axes=axes,
+                                 home_move=True)
         self.worker.start()
         self._set_controls_enabled(False)
         self._update_action_buttons()
         self.setFocus()
+
+    def _start_enable(self):
+        if self.worker is not None and self.worker.is_alive():
+            return
+        port = self._current_port()
+        if not port:
+            self._show("请选择/输入 SLCAN 串口。")
+            return
+        try:
+            axes = self._parse_axes()
+        except ValueError as exc:
+            self._show(str(exc))
+            return
+        opts = self._opts()
+        mod.STOP.clear()
+        self.home_axis = None
+        self.home_write = None
+        self.home_auto = False
+        self.home_home = False
+        self._show("使能清错中…")
+        mod.log("=" * 60)
+        mod.log(f"使能清错：{port}，速度 {opts.v_seek:g} rad/s")
+        self.worker = HomeWorker(self, port, opts, axes=axes,
+                                 home_move=False)
+        self.worker.start()
+        self._set_controls_enabled(False)
+        self._update_action_buttons()
+        self.setFocus()
+
+    def _auto_button(self):
+        if (self.ui_mode == "HOME"
+                and self.worker is not None and self.worker.is_alive()):
+            self.home_auto = True
+            self.jog_dir = 0
+            mod.log("鼠标/按钮 [自动]：HOME 自动标零", "INFO")
+            self._show("自动标零中…")
+            return
+        self._start_auto()
+
+    def _home_button(self):
+        if (self.ui_mode == "HOME"
+                and self.worker is not None and self.worker.is_alive()):
+            self.home_home = True
+            self.jog_dir = 0
+            mod.log("鼠标/按钮 [回零]：HOME 回零", "INFO")
+            self._show("回零中…")
+            return
+        self._start_home()
 
     def _stop(self):
         if self.ui_mode == "FINISH" and self._ev is not None:
@@ -916,13 +1068,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ui_mode = "HOME"
         self.home_axis = None
         self.home_write = None
+        self.home_auto = False
+        self.home_home = False
         self.jog_dir = 0
         self.jog_stamp = 0.0
         self._mouse_jog_dir = 0
-        for b in self.manual_btns:
+        for b in (self.btn_auto, self.btn_home, *self.manual_btns):
             b.setEnabled(True)
-        self._show("已回零，整臂保持。\n按 [1]-[7] 选关节，"
-                   "同数字/[Enter] 写零；[+]/[-] 点动，[D] 失能。")
+        self._show("整臂已使能/保持。\n[A] 自动标零，[1]-[7] 手动，"
+                   "同数字/[Enter] 写零，[H] 回零，[+]/[-] 点动，[D] 失能。")
         self._update_action_buttons()
 
     def _manual_button(self, axis):
@@ -936,13 +1090,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.jog_dir = 0
         self.jog_stamp = 0.0
         if axis is None:
-            self._show("已回零，整臂保持。\n未选择关节："
+            self._show("整臂保持。\n未选择关节："
                        "[+]/[-] 默认点动 J1，[Enter] 写零 J1；"
-                       "[1]-[7] 选择其它关节；[D] 失能。")
+                       "[A] 自动，[H] 回零，[1]-[7] 选轴；[D] 失能。")
         else:
-            self._show(f"已回零：J{axis}\n"
+            self._show(f"整臂保持：J{axis}\n"
                        f"同数字/[Enter] 写零；[+]/[-] 点动；"
-                       f"[Esc] 取消选择，[D] 失能。")
+                       f"[A] 自动，[H] 回零，[Esc] 取消，[D] 失能。")
         self.setFocus()
 
     def _home_confirm_zero(self, axis, key_name):
@@ -972,6 +1126,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._box = None
         self.home_axis = None
         self.home_write = None
+        self.home_auto = False
+        self.home_home = False
         self.jog_dir = 0
         color = "#c82333" if rc not in (0, 130) else "#1e7e34"
         self._show(f"流程结束（返回码 {rc}）。"
@@ -982,8 +1138,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setFocus()
 
     def _set_controls_enabled(self, enabled):
-        for w in (self.btn_scan, self.btn_auto, self.btn_home,
-                  self.edit_axes, self.spin_v, *self.manual_btns):
+        for w in (self.btn_scan, self.btn_enable, self.btn_auto,
+                  self.btn_home, self.edit_axes, self.spin_v,
+                  *self.manual_btns):
             w.setEnabled(enabled)
 
     def _update_action_buttons(self):
@@ -1121,18 +1278,28 @@ class MainWindow(QtWidgets.QMainWindow):
             elif key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
                 ax = self.home_axis if self.home_axis is not None else 1
                 self._home_confirm_zero(ax, "Enter")
+            elif text == "a":
+                self.home_auto = True
+                self.jog_dir = 0
+                mod.log("按键 A：HOME 自动标零", "INFO")
+                self._show("自动标零中…")
+            elif text == "h":
+                self.home_home = True
+                self.jog_dir = 0
+                mod.log("按键 H：HOME 回零", "INFO")
+                self._show("回零中…")
             elif key == QtCore.Qt.Key_Escape:
                 mod.log("按键 Esc：取消 HOME 点动选择", "INFO")
                 self._select_home_axis(None)
             elif text == "d":
-                mod.log("按键 D：停止回零并失能", "WARN")
+                mod.log("按键 D：停止并失能", "WARN")
                 self._stop()
             elif text == "q":
                 self.close()
             else:
                 mod.log(f"按键 {self._key_name(key, raw)}：HOME 只接受 "
-                        f"[1]-[7]/[+]/[-]/[Enter]/[Esc]/[D]/[Q]，已忽略",
-                        "WARN")
+                        f"[A]/[1]-[7]/[+]/[-]/[Enter]/[H]/[Esc]/[D]/[Q]，"
+                        f"已忽略", "WARN")
             return
 
         if text == "d":
@@ -1143,7 +1310,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if self.worker is not None and self.worker.is_alive():
             return
-        if text == "a":
+        if text == "e":
+            self._start_enable()
+        elif text == "a":
             self._start_auto()
         elif len(text) == 1 and text in "1234567":
             self._start_manual(int(text))
@@ -1176,15 +1345,17 @@ class MainWindow(QtWidgets.QMainWindow):
                     f"[Esc] 放弃")
         if self.ui_mode == "HOME":
             ax = self.home_axis if self.home_axis is not None else "1(默认)"
-            return (f"HOME J{ax}：[1]-[7] 选轴，同数字/[Enter] 写零，"
-                    f"[+]/[-] 点动，[Esc] 取消，[D] 失能")
+            return (f"HOME J{ax}：[A] 自动，[1]-[7] 选轴，"
+                    f"同数字/[Enter] 写零，[H] 回零，[+]/[-] 点动，"
+                    f"[Esc] 取消，[D] 失能")
         if self.ui_mode == "FINISH":
             return "等待失能确认：按 [D]"
         if self.ui_mode == "DISABLE":
             return "等待确认：[D] 失能 / [Q] 取消"
         if busy:
             return "运行中：A/1-7/H/Q 被忽略，按 [D] 停止"
-        return "IDLE：[A] 自动，[1]-[7] 手动，[H] 回零，[D] 失能，[Q] 退出"
+        return ("IDLE：[E] 使能清错，[A] 自动，[1]-[7] 手动，"
+                "[H] 回零，[D] 失能，[Q] 退出")
 
     def keyReleaseEvent(self, event):
         if event.isAutoRepeat():
@@ -1234,10 +1405,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 name = (f"J{ax}" if self.home_axis is not None
                         else "J1（默认）")
                 self._show(
-                    f"已回零：{name} 当前角 q={q:+.4f} rad "
+                    f"整臂保持：{name} 当前角 q={q:+.4f} rad "
                     f"({math.degrees(q):+.1f}°)\n"
                     f"同数字/[Enter] 写零；[+]/[-] 点动；"
-                    f"[Esc] 取消选择，[D] 失能。")
+                    f"[A] 自动，[H] 回零，[Esc] 取消，[D] 失能。")
 
     # ── 日志 / 关窗 ──
     def append_log(self, text):
