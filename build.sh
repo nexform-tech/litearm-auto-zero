@@ -13,6 +13,10 @@ python3 -m PyInstaller --noconfirm --clean --onefile --windowed \
   --hidden-import litearm \
   --hidden-import litearm.errors \
   --hidden-import serial \
+  --hidden-import serial.serialposix \
   --hidden-import serial.tools.list_ports \
+  --hidden-import serial.tools.list_ports_common \
+  --hidden-import serial.tools.list_ports_posix \
+  --hidden-import serial.tools.list_ports_linux \
   --exclude-module msvcrt \
   usbcan_zero_gui.py
