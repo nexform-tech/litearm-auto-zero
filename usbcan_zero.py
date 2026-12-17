@@ -96,9 +96,11 @@ BITRATE_NAME = {
 }
 
 ERR_TEXT = {
-    0x0: "失能", 0x1: "已使能", 0x8: "过压", 0x9: "欠压", 0xA: "过流",
-    0xB: "MOS 过温", 0xC: "线圈过温", 0xD: "通讯超时(空闲锁存)", 0xE: "过载",
+    0x0: "失能", 0x1: "已使能", 0x7: "固件关节故障锁存", 0x8: "过压",
+    0x9: "欠压", 0xA: "过流", 0xB: "MOS 过温", 0xC: "线圈过温",
+    0xD: "通讯超时(空闲锁存)", 0xE: "过载",
 }
+ERR_FW_FAULT = 0x7
 
 # 0xB/0xC 是锁存码，但反馈里的温度是电机内部模型估算值（绕组热点），
 # 物理壳体温度可能只有 30~50℃。低于此值才允许 0xFB 清一次。
@@ -273,315 +275,216 @@ def error(detail):
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 串口后端：POSIX（termios）/ Windows（ctypes Win32），都只用标准库
+# 固件链路：STM32 USB CDC + litearm-python SDK
+#
+# 底层不再直接收发达妙 CAN 帧：
+#   · 状态读回       → 固件 100Hz 状态流 (arm.get_state())
+#   · MIT 控制量下发 → CMD_MOVE_MIT_ALL 0x05 (arm.send_mit_all)
+#   · 使能/失能/清错 → 0x10 / 0x11 / 0x13 (arm.enable/disable/clear_faults)
+#   · 软限位放宽     → CMD_SET_JOINT_LIMITS 0x23 (RAM-only，不调 0x25)
+#   · 电机写零点     → CMD_MOTOR_ZERO 0x0C (arm.motor_zero，固件代发 0xFE+0xAA)
+#
+# 对上层保持原类名/函数名/返回结构（usbcan_zero_gui.py 与标定流程零改动）。
 # ══════════════════════════════════════════════════════════════════════════
-class _PosixSerial:
-    def __init__(self, device, baud=SERIAL_BAUD):
-        import termios
-        self._termios = termios
-        self.fd = os.open(device, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-        try:
-            self._saved = termios.tcgetattr(self.fd)
-            attrs = termios.tcgetattr(self.fd)
-            attrs[0] &= ~(termios.IGNBRK | termios.BRKINT | termios.PARMRK
-                          | termios.ISTRIP | termios.INLCR | termios.IGNCR
-                          | termios.ICRNL | termios.IXON | termios.IXOFF
-                          | termios.INPCK)
-            attrs[1] &= ~termios.OPOST
-            attrs[2] &= ~(termios.CSIZE | termios.PARENB | termios.CSTOPB)
-            attrs[2] |= termios.CS8 | termios.CREAD | termios.CLOCAL
-            attrs[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON
-                          | termios.ISIG | termios.IEXTEN)
-            speed = getattr(termios, "B%d" % baud)
-            attrs[4] = speed
-            attrs[5] = speed
-            attrs[6][termios.VMIN] = 0
-            attrs[6][termios.VTIME] = 0
-            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
-        except Exception:
-            os.close(self.fd)
-            raise
-
-    def read(self, timeout):
-        try:
-            r, _w, _x = select.select([self.fd], [], [], max(0.0, timeout))
-        except (OSError, ValueError):
-            return b""
-        if not r:
-            return b""
-        try:
-            return os.read(self.fd, 4096)
-        except (BlockingIOError, OSError):
-            return b""
-
-    def write(self, data):
-        view = memoryview(bytes(data))
-        while view:
-            try:
-                n = os.write(self.fd, view)
-            except BlockingIOError:
-                time.sleep(0.002)
-                continue
-            view = view[n:]
-
-    def close(self):
-        try:
-            self._termios.tcsetattr(self.fd, self._termios.TCSANOW, self._saved)
-        except Exception:
-            pass
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
+CDC_VID = 0x1D50
+CDC_PID = 0x606F
+FW_MIN_VERSION = (1, 14, 2)   # 0x0C 电机标零 + 0x23 放宽软限位到 ±PMAX
 
 
-class _WinSerial:
-    """极简 Win32 串口：CreateFileW + SetCommTimeouts + ReadFile/WriteFile。
+def _import_litearm():
+    import litearm
+    return litearm
 
-    不设置 DCB——USB CDC / CH340 的 SLCAN 模块不依赖串口波特率，
-    默认 8N1 即可。读超时配置成「有数据立即返回」的非阻塞语义。
+
+def _msg_value(msg):
+    """兼容 SDK 的 Msg 信封与离线假对象。"""
+    if msg is None:
+        return None
+    return getattr(msg, "value", msg)
+
+
+def _fmt_exc(exc):
+    try:
+        from litearm.errors import describe_exc
+        text = describe_exc(exc)
+        parts = [str(getattr(text, k, "") or "")
+                 for k in ("code", "title", "cause", "action")]
+        msg = " ".join(p for p in parts if p).strip()
+        if msg:
+            return msg
+    except Exception:
+        pass
+    return f"{exc.__class__.__name__}: {exc}"
+
+
+def _state_to_err(st, idx, joint, soft_off=False):
+    """把固件状态映射回上层认识的电机 err 码。
+
+    固件的关节级故障锁存在 RobotState.joint_fault / mode=EMERGENCY；上层
+    safety_check/check_fresh 只看 bus.err，所以这里映射成 ERR_FW_FAULT，
+    让原有安全检查链照常拦截。soft_off 轴（单轴零力矩模式）对外报 0。
     """
-
-    GENERIC_READ = 0x80000000
-    GENERIC_WRITE = 0x40000000
-    OPEN_EXISTING = 3
-
-    def __init__(self, device, baud=SERIAL_BAUD):
-        import ctypes
-        from ctypes import wintypes
-        self._ctypes = ctypes
-        self._wintypes = wintypes
-
-        class COMMTIMEOUTS(ctypes.Structure):
-            _fields_ = [
-                ("ReadIntervalTimeout", wintypes.DWORD),
-                ("ReadTotalTimeoutMultiplier", wintypes.DWORD),
-                ("ReadTotalTimeoutConstant", wintypes.DWORD),
-                ("WriteTotalTimeoutMultiplier", wintypes.DWORD),
-                ("WriteTotalTimeoutConstant", wintypes.DWORD),
-            ]
-
-        self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        self._k32.CreateFileW.restype = wintypes.HANDLE
-        self._k32.CreateFileW.argtypes = [
-            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-        ]
-        self._k32.ReadFile.argtypes = [
-            wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
-            ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
-        ]
-        self._k32.WriteFile.argtypes = [
-            wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
-            ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
-        ]
-        path = device if device.startswith("\\\\") else "\\\\.\\" + device
-        handle = self._k32.CreateFileW(
-            path, self.GENERIC_READ | self.GENERIC_WRITE,
-            0, None, self.OPEN_EXISTING, 0, None)
-        invalid = ctypes.c_void_p(-1).value
-        if not handle or handle == invalid:
-            raise OSError(ctypes.get_last_error(),
-                          "无法打开串口 %s（被占用或无权限）" % device)
-        self._h = handle
-        self._buf = ctypes.create_string_buffer(4096)
-        to = COMMTIMEOUTS(0xFFFFFFFF, 0, 0, 0, 2000)
-        self._k32.SetCommTimeouts(self._h, ctypes.byref(to))
-
-    def read(self, timeout):
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            n = self._wintypes.DWORD(0)
-            ok = self._k32.ReadFile(self._h, self._buf, 4096,
-                                    self._ctypes.byref(n), None)
-            if not ok:
-                raise OSError(self._ctypes.get_last_error(), "ReadFile 失败")
-            if n.value:
-                return self._buf.raw[:n.value]
-            if time.monotonic() >= deadline:
-                return b""
-            time.sleep(0.005)
-
-    def write(self, data):
-        data = bytes(data)
-        buf = self._ctypes.create_string_buffer(data)
-        n = self._wintypes.DWORD(0)
-        ok = self._k32.WriteFile(self._h, buf, len(data),
-                                 self._ctypes.byref(n), None)
-        if not ok or n.value != len(data):
-            raise OSError(self._ctypes.get_last_error(), "WriteFile 失败")
-
-    def close(self):
-        try:
-            self._k32.CloseHandle(self._h)
-        except Exception:
-            pass
+    err = int(getattr(joint, "err", 0) or 0)
+    fw_fault = bool(int(getattr(st, "joint_fault", 0) or 0) & (1 << idx))
+    mode = str(getattr(st, "mode_name", "") or "")
+    if fw_fault and err in (0x0, 0x1, 0xD):
+        err = ERR_FW_FAULT
+    elif mode == "EMERGENCY" and err in (0x0, 0x1, 0xD):
+        err = ERR_FW_FAULT
+    if soft_off and err in (0x0, 0x1, 0xD) and not fw_fault and mode != "EMERGENCY":
+        err = 0x0
+    return err
 
 
-def _open_serial(device, baud=SERIAL_BAUD):
-    if os.name == "nt":
-        return _WinSerial(device, baud)
-    return _PosixSerial(device, baud)
+def _states_from_robot_state(st, ids, soft_off=(), map_fw_fault=True):
+    out = {}
+    if st is None:
+        return out
+    joints = getattr(st, "joints", None) or []
+    n = len(joints)
+    soft = set(soft_off or ())
+    for esc in ids:
+        idx = int(esc) - 1
+        if idx < 0 or idx >= n:
+            continue
+        j = joints[idx]
+        if map_fw_fault:
+            err = _state_to_err(st, idx, j, esc in soft)
+        else:
+            err = int(getattr(j, "err", 0) or 0)
+        out[esc] = {
+            "esc": esc,
+            "mst": 0x10 + esc,
+            "err": err,
+            "q_u": 0,
+            "dq_u": 0,
+            "tau_u": 0,
+            "t_mos": int(round(float(getattr(j, "t_mos", 0.0) or 0.0))),
+            "t_coil": int(round(float(getattr(j, "t_coil", 0.0) or 0.0))),
+            "q": float(getattr(j, "q", 0.0)),
+            "dq": float(getattr(j, "dq", 0.0)),
+            "tau": float(getattr(j, "tau", 0.0)),
+        }
+    return out
 
 
-# ══════════════════════════════════════════════════════════════════════════
-# SLCAN ASCII 协议
-# ══════════════════════════════════════════════════════════════════════════
 class SlcanLink:
-    """SLCAN 链路：命令走 ASCII，收发标准帧（11 位 ID）。
-
-    SLCAN 命令：C=关闭通道 O=打开通道 S8=1Mbps V=版本
-    发送帧：t<3 位 hex id><1 位 hex len><data hex>\\r
-    接收帧：同上；z=发送成功应答；\\x07(\\a)=命令/帧被拒。
-    """
+    """历史类名保留（main/GUI 沿用）；内部是 STM32 USB CDC + litearm SDK。"""
 
     def __init__(self, device, bitrate=CAN_BITRATE, serial_baud=SERIAL_BAUD):
         self.device = device
-        self.bitrate = bitrate
-        self.serial_baud = serial_baud
-        self._port = _open_serial(device, serial_baud)
-        self._buf = b""
-        self.frames = collections.deque()   # (can_id, data)
+        self.bitrate = bitrate            # 仅兼容旧签名，底层不使用
+        self.serial_baud = serial_baud    # 仅兼容旧签名，底层不使用
+        self.frames = collections.deque()
         self.version = ""
         self.acks = 0
         self.naks = 0
+        self.arm = None
+        self.closed = True
+        self._orig_limits = {}
+        self._widened = set()
+        self._buses = []
 
+    # ── 兼容旧 SLCAN 接口（无实际 SLCAN 语义）──
     def pump(self, timeout=0.0):
-        chunk = self._port.read(timeout)
-        if not chunk:
-            return
-        self._buf += chunk.replace(b"\n", b"\r")
-        while b"\r" in self._buf:
-            line, _, self._buf = self._buf.partition(b"\r")
-            line = line.strip()
-            if line:
-                self._line(line)
-
-    def _line(self, line):
-        tag = line[:1]
-        if tag in (b"t", b"T"):
-            try:
-                if tag == b"t":
-                    can_id = int(line[1:4], 16)
-                    n = int(line[4:5], 16)
-                    start = 5
-                else:
-                    can_id = int(line[1:9], 16)
-                    n = int(line[9:10], 16)
-                    start = 10
-                raw = line[start:start + 2 * n]
-                if len(raw) == 2 * n:
-                    self.frames.append((can_id, bytes.fromhex(raw.decode("ascii"))))
-            except ValueError:
-                return
-        elif tag in (b"z", b"Z"):
-            self.acks += 1
-        elif tag in (b"\x07", b"\x1a"):
-            self.naks += 1
-        elif tag in (b"V", b"N", b"v"):
-            self.version = line.decode("ascii", "replace")
-
-    def send(self, can_id, data):
-        if not 0 <= can_id <= 0x7FF:
-            raise ValueError("标准帧 CAN ID 超范围：0x%X" % can_id)
-        frame = "t%03X%X%s\r" % (can_id, len(data), bytes(data).hex().upper())
-        self._port.write(frame.encode("ascii"))
-
-    def query_version(self):
-        self._port.write(b"V\r")
-        deadline = time.monotonic() + 0.35
-        while time.monotonic() < deadline:
-            self.pump(max(0.0, min(0.05, deadline - time.monotonic())))
-            if self.version:
-                break
-        return self.version
-
-    def open(self):
-        self._port.write(b"\r")
-        time.sleep(0.05)
-        self.pump(0.05)
-        self._port.write(b"C\r")          # 先关通道（未打开时可能回 BEL，忽略）
-        time.sleep(0.05)
-        self.pump(0.05)
-        self._port.write(self.bitrate.encode("ascii") + b"\r")
-        time.sleep(0.05)
-        self.pump(0.05)
-        self._port.write(b"O\r")          # 打开通道
-        time.sleep(0.08)
-        self.pump(0.08)
-        self.acks = 0                     # 只统计打开通道之后的应答/拒绝
-        self.naks = 0
-        self.version = self.query_version()
-        return self
-
-    def close(self):
-        try:
-            self._port.write(b"C\r")
-            time.sleep(0.02)
-        except Exception:
-            pass
-        self._port.close()
+        if timeout and timeout > 0:
+            time.sleep(min(float(timeout), 0.05))
 
     def drain(self, seconds=0.05):
-        self.frames.clear()
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            self.pump(0.01)
-        # drain 期间泵进来的在途帧也要丢掉，否则会被调用方当成
-        # 刷新后的新状态（曾导致下一轴把上一轴的 err=1 误判为当前状态）。
-        self.frames.clear()
+        if seconds and seconds > 0:
+            time.sleep(min(float(seconds), 0.05))
+
+    def query_version(self):
+        return self.version
+
+    def send(self, can_id, data):
+        # 仅保留“刷新”这条旧调用为 no-op：固件 100Hz 状态流持续上报。
+        if can_id == 0x7FF and len(data) >= 3 and data[2] == CMD_REFRESH:
+            return
+        raise RuntimeError(
+            f"底层已改用 STM32 固件接口，不再直接发送 CAN 帧（id=0x{int(can_id):X}）")
+
+    def open(self):
+        pa = _import_litearm()
+        arm = pa.Arm(port=(self.device or None), min_firmware=FW_MIN_VERSION)
+        arm.connect()
+        self.arm = arm
+        self.closed = False
+        self.version = arm.firmware or ""
+        try:
+            self._widen_limits()
+        except Exception:
+            try:
+                self._restore_limits()
+            except Exception:
+                pass
+            try:
+                arm.close()
+            except Exception:
+                pass
+            self.arm = None
+            self.closed = True
+            raise
+        return self
+
+    def _widen_limits(self):
+        """RAM 内把 7 轴软限位一次性放宽到 ±PMAX（不调 save_params/0x25）。"""
+        arm = self.arm
+        params = arm.params
+        for idx in range(7):
+            p = _msg_value(params.get_joint_param(idx))
+            if p is None:
+                raise RuntimeError(f"读取 J{idx + 1} 软限位失败")
+            self._orig_limits[idx] = (float(p.q_min), float(p.q_max))
+        for idx in range(7):
+            params.set_joint_limits(idx, -1e6, 1e6)
+            p = _msg_value(params.get_joint_param(idx))
+            if p is None:
+                raise RuntimeError(f"回读 J{idx + 1} 放宽后的软限位失败")
+            if not (p.q_min <= -12.0 and p.q_max >= 12.0):
+                raise RuntimeError(
+                    f"J{idx + 1} 固件 0x23 放宽未生效（读回 [{p.q_min:.3f}, {p.q_max:.3f}]）："
+                    f"固件需支持 0x23 放宽软限位（≥Litearm1.14.2）")
+            self._widened.add(idx)
+
+    def _restore_limits(self):
+        if self.arm is None or not self._widened:
+            return
+        for idx in sorted(self._widened):
+            lo, hi = self._orig_limits.get(idx, (None, None))
+            if lo is None:
+                continue
+            try:
+                self.arm.params.set_joint_limits(idx, lo, hi)
+            except Exception as exc:
+                log(f"J{idx + 1} 固件软限位恢复失败（原值 [{lo:.4f}, {hi:.4f}]）："
+                    f"{_fmt_exc(exc)}；固件 RAM 仍为放宽值（未调 0x25 未落 Flash），"
+                    f"请把该轴移回原限位内后重连恢复，或断电重启", "WARN")
+        self._widened.clear()
+
+    def close(self):
+        for bus in list(self._buses):
+            try:
+                bus.stop()
+            except Exception:
+                pass
+        self._buses = []
+        if self.arm is not None:
+            try:
+                self._restore_limits()
+            except Exception as exc:
+                log(f"恢复固件软限位异常：{_fmt_exc(exc)}", "WARN")
+            try:
+                self.arm.close()
+            except Exception:
+                pass
+            self.arm = None
+        self.closed = True
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 解码 / 组帧（达妙私有协议，与固件 dm_motor_drv.c 逐字段一致）
+# 兼容旧底层辅助函数（refresh_cmd 被 GUI/main 的刷新调用引用）
 # ══════════════════════════════════════════════════════════════════════════
-def uint_to_float(value, value_min, value_max, bits):
-    span = value_max - value_min
-    return float(value) * span / float((1 << bits) - 1) + value_min
-
-
-def float_to_uint(value, value_min, value_max, bits):
-    value = float(value)
-    if value != value:          # NaN → 中立值（与固件 float_to_uint 一致）
-        value = 0.0
-    value = max(value_min, min(value_max, value))
-    span = value_max - value_min
-    return int((value - value_min) * ((1 << bits) - 1) / span)
-
-
-def parse_feedback(can_id, data):
-    """解析状态帧；不是状态帧返回 None。
-
-    达妙状态帧的 CAN ID = MST_ID（默认 0x10+ESC_ID），data[0] 高 4 位 err、
-    低 4 位电机 ID。这里不硬编码 MST 范围：只要不是 0x7FF 广播应答的 8 字节
-    帧，就按电机状态帧解析（兼容被改过 MST_ID 的电机）。
-    """
-    if len(data) < 8 or can_id >= 0x7FF:
-        return None
-    esc = data[0] & 0x0F
-    if esc == 0:
-        return None
-    q_u = (data[1] << 8) | data[2]
-    dq_u = (data[3] << 4) | (data[4] >> 4)
-    tau_u = ((data[4] & 0x0F) << 8) | data[5]
-    return {
-        "esc": esc,
-        "mst": can_id,
-        "err": data[0] >> 4,
-        "q_u": q_u,
-        "dq_u": dq_u,
-        "tau_u": tau_u,
-        "t_mos": data[6],
-        "t_coil": data[7],
-    }
-
-
-def control_cmd(link, can_id, cmd):
-    """达妙 8 字节控制命令：{FF×7, cmd}。cmd: 0xFC 使能 / 0xFD 失能 /
-    0xFB 清故障 / 0xFE 设零。CAN ID = 电机 ID + 控制模式偏移。"""
-    link.send(can_id, b"\xff" * 7 + bytes([cmd]))
-
-
 def refresh_cmd(esc):
     return bytes([esc & 0xFF, 0x00, CMD_REFRESH, 0, 0, 0, 0, 0])
 
@@ -594,63 +497,59 @@ def set_zero_frame():
     return b"\xff" * 7 + bytes([CMD_SET_ZERO])
 
 
-def mit_data(esc, model, q, dq, kp, kd, tau):
-    """MIT 控制帧 8 字节（12/12/12 bit 定点），与 dm_motor_drv.c mit_ctrl
-    及 damiao_socketcan.control_mit 一致。"""
-    qmax, dqmax, tmax = MODEL_LIMITS[model]
-    q_u = float_to_uint(q, -qmax, qmax, 16)
-    dq_u = float_to_uint(dq, -dqmax, dqmax, 12)
-    kp_u = float_to_uint(kp, 0.0, KP_MAX, 12)
-    kd_u = float_to_uint(kd, 0.0, KD_MAX, 12)
-    tau_u = float_to_uint(tau, -tmax, tmax, 12)
-    return bytes([
-        (q_u >> 8) & 0xFF,
-        q_u & 0xFF,
-        (dq_u >> 4) & 0xFF,
-        ((dq_u & 0x0F) << 4) | ((kp_u >> 8) & 0x0F),
-        kp_u & 0xFF,
-        (kd_u >> 4) & 0xFF,
-        ((kd_u & 0x0F) << 4) | ((tau_u >> 8) & 0x0F),
-        tau_u & 0xFF,
-    ])
+def control_cmd(link, can_id, cmd):
+    """旧底层控制命令入口 → 固件 SDK 对应方法。"""
+    arm = getattr(link, "arm", None)
+    if arm is None:
+        raise RuntimeError("固件未连接")
+    if cmd == CMD_CLEAR_ERR:
+        st = _msg_value(arm.get_state(refresh=False))
+        if st is not None and str(getattr(st, "mode_name", "")) == "EMERGENCY":
+            arm.reset()
+        else:
+            arm.clear_faults()
+    elif cmd == CMD_ENABLE:
+        arm.enable()
+    elif cmd == CMD_DISABLE:
+        arm.disable()
+    elif cmd == CMD_REFRESH:
+        return
+    elif cmd == CMD_SET_ZERO:
+        raise RuntimeError("设零请经固件 CMD_MOTOR_ZERO 0x0C（不再直接发 0xFE）")
+    elif cmd == CMD_SAVE:
+        raise RuntimeError("写 Flash 由固件 0x0C 内部完成（不再直接发 0xAA）")
+    else:
+        raise RuntimeError(f"不支持的底层控制命令 0x{int(cmd):02X}")
 
 
 def read_states(link, ids, models, timeout=0.4, retries=3):
-    """读全部轴状态：0x7FF 0xCC 刷新 → 收 MST 状态帧。返回 {esc: state}。
-
-    注意：drain 要足够长（0.2s）。上一轴失能/停止发帧后，总线上可能还有
-    大量在途旧状态帧；drain 太短会让旧帧冒充本次刷新结果（模拟测试中
-    出现过下一轴把上一轴的 err=1 当成当前状态而误判）。
-    """
+    """从固件状态流读全轴状态，返回与旧实现相同结构的 {esc: state}。"""
+    arm = getattr(link, "arm", None)
+    if arm is None:
+        return {}
     got = {}
+    tmo = max(0.2, float(timeout))
     for _attempt in range(max(1, retries)):
-        missing = [i for i in ids if i not in got]
-        if not missing:
+        st = None
+        try:
+            st = _msg_value(arm.get_state(refresh=True, timeout=tmo))
+        except Exception:
+            st = None
+        if st is None:
+            try:
+                st = _msg_value(arm.get_state(refresh=False))
+            except Exception:
+                st = None
+        if st is not None:
+            got.update(_states_from_robot_state(st, ids, map_fw_fault=False))
+        if all(i in got for i in ids):
             break
-        link.drain(0.2)
-        for esc in missing:
-            link.send(0x7FF, refresh_cmd(esc))
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            link.pump(min(0.02, max(0.0, deadline - time.monotonic())))
-            while link.frames:
-                can_id, data = link.frames.popleft()
-                fb = parse_feedback(can_id, data)
-                if fb and fb["esc"] in ids and fb["esc"] not in got:
-                    qmax, dqmax, tmax = MODEL_LIMITS[models[fb["esc"]]]
-                    fb["q"] = uint_to_float(fb["q_u"], -qmax, qmax, 16)
-                    fb["dq"] = uint_to_float(fb["dq_u"], -dqmax, dqmax, 12)
-                    fb["tau"] = uint_to_float(fb["tau_u"], -tmax, tmax, 12)
-                    got[fb["esc"]] = fb
-            if len(got) >= len(ids):
-                break
+        time.sleep(0.05)
     return got
 
 
-
-
 # ══════════════════════════════════════════════════════════════════════════
-# 总线封装：SLCAN + 状态缓存 + MIT 帧下发
+# 总线封装：固件状态快照 + MIT_ALL 下发布缓冲（50Hz 发送线程）
 # ══════════════════════════════════════════════════════════════════════════
 class ArmBus:
     def __init__(self, link, ids, models, hz):
@@ -659,36 +558,122 @@ class ArmBus:
         self.models = models
         self.hz = float(hz)
         self.q = {}          # esc -> 最新反馈位置
-        self.err = {}        # esc -> 最新 err 码
+        self.err = {}        # esc -> 最新 err 码（含固件故障映射）
         self.t_rx = {}       # esc -> 收到反馈的 monotonic 时刻
         self.t_mos = {}
         self.t_coil = {}
         # 保持目标：进入标定时锁定一次，整个流程不跟随实测漂移。
-        # 用户要求其余轴「持位、不能动」——锁定目标比每拍跟实测更硬。
         self.hold_targets = {}
-        self.save_acks = set()   # 收到过 0xAA 保存应答的 esc
+        self.save_acks = set()
         self.controlling = False
 
-    # ── 收帧 ──
+        self._arm = getattr(link, "arm", None)
+        self._fw_state = None
+        self._last_seq = None
+        self._soft_off = set()       # 逻辑“单轴失能”= 该轴零增益零力矩
+
+        self._buf_lock = threading.RLock()
+        self._arm_lock = threading.RLock()
+        self._buf_q = [0.0] * 7
+        self._buf_dq = [0.0] * 7
+        self._buf_kp = [0.0] * 7
+        self._buf_kd = [0.0] * 7
+        self._buf_tau = [0.0] * 7
+        self._dirty = threading.Event()
+        self._sending = False
+        self._send_error = None
+        self._stop = threading.Event()
+        if hasattr(link, "_buses"):
+            link._buses.append(self)
+        self._sender = threading.Thread(
+            target=self._sender_loop, name="litearm-mit-sender", daemon=True)
+        self._sender.start()
+
+    # ── 内部：SDK 对象 / 发送线程 / 状态同步 ──
+    def _arm_obj(self):
+        arm = getattr(self.link, "arm", None)
+        return arm if arm is not None else self._arm
+
+    def _sender_loop(self):
+        """按 hz 向固件发 CMD_MOVE_MIT_ALL；短时合并同一控制拍的 7 轴更新。"""
+        keepalive = max(0.02, min(0.04, 1.0 / max(self.hz, 10.0)))
+        while not self._stop.is_set():
+            triggered = self._dirty.wait(timeout=keepalive)
+            if self._stop.is_set():
+                break
+            if not self._sending:
+                if triggered:
+                    self._dirty.clear()
+                time.sleep(0.01)
+                continue
+            if triggered:
+                # 合并 send_hold / hold_others 里连续 7 次 send_mit 为一帧
+                time.sleep(0.002)
+                self._dirty.clear()
+            arm = self._arm_obj()
+            if arm is None:
+                continue
+            with self._buf_lock:
+                q = list(self._buf_q)
+                dq = list(self._buf_dq)
+                kp = list(self._buf_kp)
+                kd = list(self._buf_kd)
+                tau = list(self._buf_tau)
+            with self._arm_lock:
+                if not self._sending or self._stop.is_set():
+                    continue
+                try:
+                    arm.send_mit_all(q, dq, kp, kd, tau)
+                    if self._send_error is not None:
+                        self._send_error = None
+                except Exception as exc:
+                    if self._stop.is_set() or getattr(self.link, "closed", False):
+                        break
+                    if self._send_error is None:
+                        self._send_error = exc
+
+    def stop(self):
+        self._stop.set()
+        self._sending = False
+        self._dirty.set()
+        try:
+            self._sender.join(timeout=1.5)
+        except Exception:
+            pass
+
+    def _sync_state(self, st):
+        if st is None:
+            return
+        self._fw_state = st
+        seq = getattr(st, "seq", None)
+        new_frame = (seq != self._last_seq)
+        self._last_seq = seq
+        now = time.monotonic()
+        states = _states_from_robot_state(st, self.ids, self._soft_off)
+        for esc, s in states.items():
+            self.q[esc] = s["q"]
+            self.err[esc] = s["err"]
+            self.t_mos[esc] = s["t_mos"]
+            self.t_coil[esc] = s["t_coil"]
+            if new_frame or esc not in self.t_rx:
+                self.t_rx[esc] = now
+
+    def _refresh_state(self, timeout=0.0):
+        arm = self._arm_obj()
+        if arm is None:
+            return
+        if timeout and timeout > 0:
+            time.sleep(float(timeout))
+        try:
+            st = _msg_value(arm.get_state(refresh=False))
+        except Exception:
+            st = None
+        if st is not None:
+            self._sync_state(st)
+
+    # ── 收帧 / 状态 ──
     def poll(self, timeout=0.0):
-        self.link.pump(timeout)
-        while self.link.frames:
-            can_id, data = self.link.frames.popleft()
-            if can_id == 0x7FF:
-                # 0xAA 保存应答：{id_l, id_h, 0xAA, 0x01, ...}
-                if len(data) >= 4 and data[2] == CMD_SAVE:
-                    self.save_acks.add(data[0] & 0x0F)
-                continue
-            fb = parse_feedback(can_id, data)
-            if fb is None or fb["esc"] not in self.ids:
-                continue
-            esc = fb["esc"]
-            qmax, dqmax, _tmax = MODEL_LIMITS[self.models[esc]]
-            self.q[esc] = uint_to_float(fb["q_u"], -qmax, qmax, 16)
-            self.err[esc] = fb["err"]
-            self.t_mos[esc] = fb["t_mos"]
-            self.t_coil[esc] = fb["t_coil"]
-            self.t_rx[esc] = time.monotonic()
+        self._refresh_state(timeout=timeout)
 
     def missing(self):
         return [i for i in self.ids if i not in self.q]
@@ -698,6 +683,8 @@ class ArmBus:
         self.hold_targets = {i: self.q[i] for i in self.ids if i in self.q}
 
     def check_fresh(self, grace=FEEDBACK_TIMEOUT, exclude=None):
+        if self._send_error is not None:
+            raise RuntimeError(f"固件 MIT 指令下发失败：{_fmt_exc(self._send_error)}")
         now = time.monotonic()
         stale = []
         for esc in self.ids:
@@ -719,27 +706,41 @@ class ArmBus:
                                    for i in bad)
                 raise RuntimeError(f"控制中出现电机故障：{detail}")
 
-    # ── MIT 帧下发 ──
+    # ── MIT 指令缓冲 ──
     def send_mit(self, esc, q, dq, kp, kd, tau):
-        data = mit_data(esc, self.models[esc], q, dq, kp, kd, tau)
-        self.link.send(esc, data)
+        idx = int(esc) - 1
+        if not 0 <= idx < 7:
+            return
+        with self._buf_lock:
+            self._buf_q[idx] = float(q)
+            self._buf_dq[idx] = float(dq)
+            self._buf_kp[idx] = float(kp)
+            self._buf_kd[idx] = float(kd)
+            self._buf_tau[idx] = float(tau)
+        self._dirty.set()
 
     def send_hold(self, target_esc=None, q_target=0.0, kp=None, kd=None, tau=0.0):
-        """对所有轴发 MIT 帧：其余轴按**锁定的保持目标**刚性持位；
-        target_esc 轴用给定目标/增益/前馈。"""
-        for esc in self.ids:
-            if esc == target_esc:
-                self.send_mit(esc, q_target, 0.0, kp, kd, tau)
-            else:
-                hkp, hkd = HOLD_GAIN[esc]
-                self.send_mit(esc, self.hold_targets[esc], 0.0, hkp, hkd, 0.0)
+        with self._buf_lock:
+            for esc in self.ids:
+                idx = int(esc) - 1
+                if not 0 <= idx < 7:
+                    continue
+                if esc == target_esc:
+                    self._buf_q[idx] = float(q_target)
+                    self._buf_dq[idx] = 0.0
+                    self._buf_kp[idx] = float(kp) if kp is not None else 0.0
+                    self._buf_kd[idx] = float(kd) if kd is not None else 0.0
+                    self._buf_tau[idx] = float(tau)
+                else:
+                    hkp, hkd = HOLD_GAIN[esc]
+                    self._buf_q[idx] = self.hold_targets.get(esc, self.q.get(esc, 0.0))
+                    self._buf_dq[idx] = 0.0
+                    self._buf_kp[idx] = hkp
+                    self._buf_kd[idx] = hkd
+                    self._buf_tau[idx] = 0.0
+        self._dirty.set()
 
     def hold_except(self, exclude, seconds=0.0, deadline=None, check=True):
-        """只给除 exclude 外的轴发保持帧（用于单轴失能/自复位的窗口）。
-
-        exclude 轴此时可能正在失能、自复位或重新使能，不能给它发 MIT。
-        其余轴按锁定目标持续持位；check=True 时要求它们保持 err=1。
-        """
         if deadline is None:
             deadline = time.monotonic() + max(0.0, seconds)
         t_next = time.monotonic()
@@ -753,209 +754,317 @@ class ArmBus:
                     detail = ", ".join(
                         f"J{i}=0x{self.err.get(i, -1):X}" for i in bad)
                     raise RuntimeError(f"保持中的轴失能/故障：{detail}")
-            for esc in self.ids:
-                if esc == exclude:
-                    continue
-                hkp, hkd = HOLD_GAIN[esc]
-                self.send_mit(esc, self.hold_targets[esc], 0.0, hkp, hkd, 0.0)
+            with self._buf_lock:
+                for esc in self.ids:
+                    if esc == exclude:
+                        continue
+                    idx = int(esc) - 1
+                    if not 0 <= idx < 7:
+                        continue
+                    hkp, hkd = HOLD_GAIN[esc]
+                    self._buf_q[idx] = self.hold_targets.get(esc, self.q.get(esc, 0.0))
+                    self._buf_dq[idx] = 0.0
+                    self._buf_kp[idx] = hkp
+                    self._buf_kd[idx] = hkd
+                    self._buf_tau[idx] = 0.0
+            self._dirty.set()
             if time.monotonic() >= deadline:
                 return
             t_next = _tick(self, t_next)
 
     # ── 使能 / 失能 ──
     def disable_axis(self, esc, repeat=2):
-        """只失能一根轴；其余轴由调用方的保持循环继续持位。"""
-        for _ in range(max(1, repeat)):
-            control_cmd(self.link, esc, CMD_DISABLE)
-            time.sleep(0.01)
+        """只让目标轴零力矩（其余轴保持）；对外仍表现为该轴 err=0。"""
+        esc = int(esc)
+        self._soft_off.add(esc)
+        idx = esc - 1
+        with self._buf_lock:
+            if 0 <= idx < 7:
+                self._buf_q[idx] = self.q.get(esc, 0.0)
+                self._buf_dq[idx] = 0.0
+                self._buf_kp[idx] = 0.0
+                self._buf_kd[idx] = 0.0
+                self._buf_tau[idx] = 0.0
+        self.err[esc] = 0x0
+        self._dirty.set()
 
     def disable_all(self, repeat=2):
-        for _ in range(max(1, repeat)):
-            for esc in self.ids:
-                control_cmd(self.link, esc, CMD_DISABLE)
-                time.sleep(0.002)
-            time.sleep(0.005)
+        self._sending = False
         self.controlling = False
+        self._dirty.clear()
+        arm = self._arm_obj()
+        with self._arm_lock:
+            if arm is not None:
+                for _ in range(max(1, repeat)):
+                    try:
+                        arm.disable()
+                    except Exception as exc:
+                        log(f"固件失能命令失败：{_fmt_exc(exc)}", "WARN")
+        self._soft_off.clear()
+        self._send_error = None
+
+    def _is_arm_enabled(self):
+        st = self._fw_state
+        return bool(st is not None and getattr(st, "enabled", False))
+
+    def _prime_hold(self):
+        with self._buf_lock:
+            for esc in self.ids:
+                idx = int(esc) - 1
+                if not 0 <= idx < 7:
+                    continue
+                if esc in self._soft_off:
+                    self._buf_q[idx] = self.q.get(esc, 0.0)
+                    self._buf_dq[idx] = 0.0
+                    self._buf_kp[idx] = 0.0
+                    self._buf_kd[idx] = 0.0
+                    self._buf_tau[idx] = 0.0
+                else:
+                    hkp, hkd = HOLD_GAIN[esc]
+                    self._buf_q[idx] = self.hold_targets.get(esc, self.q.get(esc, 0.0))
+                    self._buf_dq[idx] = 0.0
+                    self._buf_kp[idx] = hkp
+                    self._buf_kd[idx] = hkd
+                    self._buf_tau[idx] = 0.0
+        self._dirty.set()
+
+    def _ensure_arm_enabled(self, timeout=4.0):
+        arm = self._arm_obj()
+        if arm is None:
+            return False
+        try:
+            with self._arm_lock:
+                try:
+                    arm.enable(attempts=12)
+                except Exception as exc:
+                    # 0x06 = 锁存故障/EMERGENCY，须先 reset 再使能
+                    if getattr(exc, "code", None) == 0x06:
+                        arm.reset()
+                        arm.enable(attempts=12)
+                    else:
+                        raise
+        except Exception as exc:
+            log(f"整臂使能失败：{_fmt_exc(exc)}", "ERROR")
+            return False
+        self._send_error = None
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        while time.monotonic() < deadline:
+            self.poll(0)
+            if self._is_arm_enabled() and all(
+                    self.err.get(i) == 0x1 for i in self.ids):
+                return True
+            time.sleep(0.01)
+        self.poll(0)
+        left = [i for i in self.ids if self.err.get(i) != 0x1]
+        if left:
+            log("整臂使能后仍有轴未就绪：" + ", ".join(
+                f"J{i}=0x{self.err.get(i, -1):X}" for i in left), "WARN")
+        return False
 
     def ensure_enabled(self, timeout=4.0):
-        """把未使能的轴清障并 0xFC 使能，整臂锁定 hold_targets 持位。
-
-        已使能（err=1）的轴不重新使能、不失能——直接发保持帧接管。
-        """
+        """固件使能整臂并锁定 hold_targets 持位。已使能健康则直接接管。"""
         self.poll(0.05)
         for esc in self.ids:
-            err = self.err.get(esc)
-            if err == 0x1:
-                continue
-            if err not in (0x0, 0x1):
-                control_cmd(self.link, esc, CMD_CLEAR_ERR)
+            if esc not in self.hold_targets:
+                self.hold_targets[esc] = self.q.get(esc, 0.0)
+        st = self._fw_state
+        if self._is_arm_enabled() and all(
+                self.err.get(i) == 0x1 for i in self.ids):
+            self._soft_off.clear()
+            self.controlling = True
+            self._sending = True
+            self._prime_hold()
+            self._dirty.set()
+            # 稳定 0.2s 后复核（与旧流程一致）
+            end = time.monotonic() + 0.2
+            while time.monotonic() < end:
+                self.poll(0)
                 time.sleep(0.01)
-            control_cmd(self.link, esc, CMD_ENABLE)
-            time.sleep(0.01)
-        deadline = time.monotonic() + timeout
-        t_next = time.monotonic()
-        while time.monotonic() < deadline:
-            check_stop()
-            self.poll(0)
-            for esc in self.ids:
-                if esc in self.hold_targets:
-                    hkp, hkd = HOLD_GAIN[esc]
-                    self.send_mit(esc, self.hold_targets[esc], 0.0, hkp, hkd, 0.0)
             if all(self.err.get(i) == 0x1 for i in self.ids):
-                self.controlling = True
-                # 刚使能时可能有轴还停在 0xD 的瞬态/旧帧上：
-                # 先稳定保持 0.2s，再对仍未使能的轴补一次清障+使能。
-                self.hold_except(None, seconds=0.2, check=False)
-                self.poll(0.05)
-                bad = [i for i in self.ids if self.err.get(i) != 0x1]
-                if bad:
-                    for esc in bad:
-                        if self.err.get(esc) == 0xD:
-                            control_cmd(self.link, esc, CMD_CLEAR_ERR)
-                            time.sleep(0.02)
-                        control_cmd(self.link, esc, CMD_ENABLE)
-                        time.sleep(0.02)
-                    log("使能后仍有轴未就绪：" + ", ".join(
-                        f"J{i}=0x{self.err.get(i, -1):X}" for i in bad),
-                        "WARN")
-                    deadline = time.monotonic() + 2.0
-                    t_next = time.monotonic()
-                    while time.monotonic() < deadline:
-                        self.poll(0)
-                        for esc in self.ids:
-                            if esc in self.hold_targets:
-                                hkp, hkd = HOLD_GAIN[esc]
-                                self.send_mit(esc, self.hold_targets[esc],
-                                              0.0, hkp, hkd, 0.0)
-                        if all(self.err.get(i) == 0x1 for i in self.ids):
-                            break
-                        t_next = _tick(self, t_next)
-                left = [i for i in self.ids if self.err.get(i) != 0x1]
-                if left:
-                    log("整臂使能失败：" + ", ".join(
-                        f"J{i}=0x{self.err.get(i, -1):X}" for i in left)
-                        + "；检查电机电源/急停/接线，必要时断电重启",
-                        "ERROR")
-                    return False
                 return True
-            t_next = _tick(self, t_next)
-        return False
+        # 未使能 / 不健康：先失能再清故障
+        if self._is_arm_enabled():
+            with self._arm_lock:
+                self._sending = False
+                try:
+                    arm = self._arm_obj()
+                    if arm is not None:
+                        arm.disable()
+                except Exception:
+                    pass
+            time.sleep(0.05)
+            self.poll(0)
+            st = self._fw_state
+        need_reset = bool(
+            st is not None and str(getattr(st, "mode_name", "")) == "EMERGENCY")
+        arm = self._arm_obj()
+        try:
+            with self._arm_lock:
+                if arm is not None:
+                    if need_reset:
+                        arm.reset()
+                    else:
+                        arm.clear_faults()
+        except Exception as exc:
+            log(f"清故障命令失败：{_fmt_exc(exc)}", "WARN")
+        if not self._ensure_arm_enabled(timeout=timeout):
+            try:
+                with self._arm_lock:
+                    if arm is not None:
+                        arm.reset()
+            except Exception:
+                pass
+            if not self._ensure_arm_enabled(timeout=timeout):
+                return False
+        self.controlling = True
+        self._soft_off.clear()
+        self._sending = True
+        self._prime_hold()
+        end = time.monotonic() + 0.2
+        while time.monotonic() < end:
+            self.poll(0)
+            if any(self.err.get(i) != 0x1 for i in self.ids):
+                break
+            time.sleep(0.01)
+        self.poll(0)
+        bad = [i for i in self.ids if self.err.get(i) != 0x1]
+        if bad:
+            log("使能后仍有轴未就绪：" + ", ".join(
+                f"J{i}=0x{self.err.get(i, -1):X}" for i in bad), "WARN")
+            try:
+                with self._arm_lock:
+                    if arm is not None:
+                        arm.clear_faults()
+            except Exception:
+                pass
+            end = time.monotonic() + 2.0
+            while time.monotonic() < end:
+                self.poll(0)
+                if all(self.err.get(i) == 0x1 for i in self.ids):
+                    break
+                time.sleep(0.01)
+            left = [i for i in self.ids if self.err.get(i) != 0x1]
+            if left:
+                log("整臂使能失败：" + ", ".join(
+                    f"J{i}=0x{self.err.get(i, -1):X}" for i in left)
+                    + "；检查电机电源/急停/接线，必要时断电重启", "ERROR")
+                return False
+        return True
 
     def enable_axis(self, esc, timeout=2.5):
-        """单轴使能：失能/故障时先 0xFB，0xFC 后等 err=1；期间保持其余轴。"""
+        """单轴使能/恢复保持；底层固件只能整臂使能，但上层语义保持不变。"""
+        esc = int(esc)
         self.poll(0)
-        if self.err.get(esc) == 0x1:
-            self.send_mit(esc, self.hold_targets[esc], 0.0, *HOLD_GAIN[esc], 0.0)
-            return True
-        err = self.err.get(esc)
-        if err not in (0x0, 0x1):
-            control_cmd(self.link, esc, CMD_CLEAR_ERR)
-            time.sleep(0.01)
-        control_cmd(self.link, esc, CMD_ENABLE)
-        deadline = time.monotonic() + timeout
-        t_next = time.monotonic()
+        if esc in self._soft_off and self._is_arm_enabled():
+            # 逻辑单轴失能 → 仅恢复该轴保持
+            self._soft_off.discard(esc)
+            self.controlling = True
+            self._sending = True
+            self._prime_hold()
+            deadline = time.monotonic() + max(0.5, float(timeout))
+            while time.monotonic() < deadline:
+                self.poll(0)
+                if self.err.get(esc) == 0x1:
+                    return True
+                time.sleep(0.01)
+            return False
+        self._soft_off.discard(esc)
+        if self._is_arm_enabled():
+            self.controlling = True
+            self._sending = True
+            self._prime_hold()
+            deadline = time.monotonic() + max(0.5, float(timeout))
+            while time.monotonic() < deadline:
+                self.poll(0)
+                if self.err.get(esc) == 0x1:
+                    return True
+                time.sleep(0.01)
+            return False
+        # 整臂处于失能（如固件 0x0C 复位后）：整臂重新使能
+        if not self._ensure_arm_enabled(timeout=max(2.5, float(timeout) + 2.0)):
+            return False
+        self.controlling = True
+        self._sending = True
+        self._prime_hold()
+        deadline = time.monotonic() + max(1.0, float(timeout))
         while time.monotonic() < deadline:
-            check_stop()
             self.poll(0)
-            for other in self.ids:
-                if other == esc:
-                    continue
-                hkp, hkd = HOLD_GAIN[other]
-                self.send_mit(other, self.hold_targets[other], 0.0, hkp, hkd, 0.0)
             if self.err.get(esc) == 0x1:
-                # 使能瞬间立刻用锁定目标锁位
-                self.send_mit(esc, self.hold_targets[esc], 0.0,
-                              *HOLD_GAIN[esc], 0.0)
                 return True
-            t_next = _tick(self, t_next)
+            time.sleep(0.01)
         return False
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 串口枚举 / 选择
+# 设备枚举 / 选择（STM32 USB CDC，VID:PID 1D50:606F）
 # ══════════════════════════════════════════════════════════════════════════
+def _serial_port_infos():
+    try:
+        from serial.tools import list_ports as _lp
+        return list(_lp.comports())
+    except Exception:
+        return []
+
+
 def list_ports():
-    if os.name == "nt":
-        ports = []
-        try:
-            import winreg
-            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                                 r"HARDWARE\DEVICEMAP\SERIALCOMM")
-            i = 0
-            while True:
-                try:
-                    _name, value, _type = winreg.EnumValue(key, i)
-                except OSError:
-                    break
-                ports.append(value)
-                i += 1
-        except OSError:
-            pass
-        return sorted(ports)
-    patterns = ["/dev/ttyACM*", "/dev/ttyUSB*", "/dev/cu.usb*", "/dev/tty.usb*"]
-    ports = set()
-    for pattern in patterns:
-        ports.update(glob.glob(pattern))
-    return sorted(ports)
+    infos = _serial_port_infos()
+    cdc = sorted(str(p.device) for p in infos
+                 if getattr(p, "vid", None) == CDC_VID
+                 and getattr(p, "pid", None) == CDC_PID)
+    if cdc:
+        return cdc
+    devs = []
+    for p in infos:
+        d = str(p.device)
+        up = d.upper()
+        if ("TTYACM" in up or "TTYUSB" in up or "/CU.USB" in up
+                or up.startswith("COM") or "/DEV/CU." in up):
+            devs.append(d)
+    if devs:
+        return sorted(set(devs))
+    if os.name != "nt":
+        out = set()
+        for pat in ("/dev/ttyACM*", "/dev/ttyUSB*", "/dev/cu.usb*", "/dev/tty.usb*"):
+            out.update(glob.glob(pat))
+        return sorted(out)
+    return []
 
 
 def probe_slcan(device, serial_baud=SERIAL_BAUD):
-    """探测串口是否为 SLCAN 设备：发 V，等版本号（如 V1010）。"""
-    port = None
-    try:
-        port = _open_serial(device, serial_baud)
-        time.sleep(0.03)
-        port.read(0.05)
-        port.write(b"V\r")
-        buf = b""
-        deadline = time.monotonic() + 0.4
-        while time.monotonic() < deadline:
-            chunk = port.read(0.05)
-            if chunk:
-                buf += chunk
-                if b"\r" in buf or b"\n" in buf:
-                    break
-        text = buf.replace(b"\r", b" ").replace(b"\n", b" ").decode(
-            "ascii", "replace").strip()
-        upper = text.upper()
-        if text.upper().startswith("V") or "CANABLE" in upper or "SLCAN" in upper:
-            return text
-        return None
-    except OSError:
-        return None
-    finally:
-        if port is not None:
-            try:
-                port.close()
-            except Exception:
-                pass
+    """探测串口是否为 litearm STM32 CDC 固件设备。"""
+    for p in _serial_port_infos():
+        if str(p.device) == str(device):
+            vid = getattr(p, "vid", None)
+            pid = getattr(p, "pid", None)
+            if vid == CDC_VID and pid == CDC_PID:
+                return f"CDC {vid:04X}:{pid:04X}"
+            return None
+    return None
 
 
 def choose_port(args):
-    """--port 直接用；否则枚举 + 探测 + 交互选择。返回设备路径或 None。"""
+    """--port 直接用；否则枚举 STM32 CDC + 交互选择。返回设备路径或 None。"""
     if args.port:
         return args.port
 
     ports = list_ports()
     if not ports:
-        log("没有找到串口设备（/dev/ttyACM*、/dev/ttyUSB* 等）。"
-            "请检查 USB-CAN 模块是否插好。", "ERROR")
+        log("没有找到串口设备。请确认机械臂 STM32 USB CDC 已插好。", "ERROR")
         return None
 
-    print("扫描串口（发 V 命令探测 SLCAN）：", flush=True)
+    print("扫描串口（检测 STM32 CDC 1D50:606F）：", flush=True)
     hits = []
     for dev in ports:
         ver = probe_slcan(dev, args.serial_baud)
         if ver:
             hits.append(dev)
-            print(f"  [SLCAN] {dev}  版本/标识: {ver}", flush=True)
+            print(f"  [CDC] {dev}  {ver}", flush=True)
         else:
-            print(f"  [  ?  ] {dev}  无 SLCAN 版本应答", flush=True)
+            print(f"  [ ? ] {dev}  非 STM32 CDC 固件设备", flush=True)
 
     if not hits:
-        log("没有检测到 SLCAN 版本应答。若模块是 candleLight/gs_usb 固件（不是 "
-            "SLCAN），本脚本无法直接驱动；CH340/CANable(SLCAN) 才可用。"
-            "部分 SLCAN 固件不回应 V 命令，可手动指定 --port。", "WARN")
+        log("没有检测到 STM32 CDC 固件设备（VID:PID 1D50:606F）。"
+            "本工具不再使用 USB-SLCAN 模块；可用 --port 手动指定固件串口。", "WARN")
         if args.yes or not sys.stdin.isatty():
             return None
         try:
@@ -964,10 +1073,10 @@ def choose_port(args):
             return None
         return ans or None
     if len(hits) == 1:
-        log(f"使用唯一检测到的 SLCAN 设备：{hits[0]}", "OK")
+        log(f"使用唯一检测到的固件设备：{hits[0]}", "OK")
         return hits[0]
 
-    print("检测到多个 SLCAN 设备，请选择：", flush=True)
+    print("检测到多个固件设备，请选择：", flush=True)
     for i, dev in enumerate(hits, 1):
         print(f"  [{i}] {dev}", flush=True)
     if args.yes or not sys.stdin.isatty():
@@ -1250,47 +1359,64 @@ def drive_to(bus, axis, q_des, rate, timeout=60.0):
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 写零点（0xFE 设零 + 0xAA 保存）
+# 写零点（固件 CMD_MOTOR_ZERO 0x0C；固件内部代发 0xFE + 0xAA）
 # ══════════════════════════════════════════════════════════════════════════
 def set_zero_and_save(bus, esc, timeout=8.0):
-    """单轴已失能后调用：0xFE 设零 → 0xAA 保存 Flash → 等恢复。
+    """单轴已“逻辑失能”后调用：固件 0x0C 设零 + 写电机 Flash。
 
-    全程只给其余 6 轴发 MIT 保持帧（不给 esc 发，它正在自复位），
-    保证其余轴一直使能持位、不动。返回 (alive, ack)。
+    固件 0x0C 要求整臂处于失能态（固件只有整臂失能命令），所以这里先停发送
+    并以 arm.disable() 整臂失能 -> motor_zero([esc-1])（延迟 ACK ~2.0-2.5s）
+    -> 返回 (alive, ack)。调用方随后 enable_axis 会重新整臂使能并恢复持位。
     """
-    link = bus.link
-    # 不能 drain(0.1)：其它轴 100ms 收不到保持帧会锁存 0xD
-    bus.poll(0)
-    link.frames.clear()
-    for offset in MODE_OFFSETS:
-        link.send(esc + offset, set_zero_frame())
-        bus.hold_except(esc, seconds=0.03, check=False)
-    bus.hold_except(esc, seconds=0.2, check=False)
-
-    bus.save_acks.discard(esc)
-    link.send(0x7FF, save_cmd(esc))
-    t0 = time.monotonic()
-    deadline = t0 + timeout
-    t_next = time.monotonic()
-    next_refresh = t0
+    arm = getattr(bus.link, "arm", None)
+    if arm is None:
+        return False, False
+    with bus._arm_lock:
+        bus._sending = False
+        bus._dirty.clear()
+        try:
+            arm.disable()
+        except Exception as exc:
+            log(f"J{esc} 写零前固件失能失败：{_fmt_exc(exc)}", "ERROR")
+            return False, False
+    # 等状态帧确认已失能
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        bus.poll(0)
+        st = bus._fw_state
+        if st is not None and not getattr(st, "enabled", False):
+            break
+        time.sleep(0.01)
+    # 0x0C：延迟 ACK；报错/超时不自动重试（可能在已移动的新姿态二次置零）
+    try:
+        arm.motor_zero([int(esc) - 1], timeout=max(5.0, float(timeout)))
+    except Exception as exc:
+        log(f"J{esc} 固件 0x0C 标零失败：{_fmt_exc(exc)}", "ERROR")
+        bus.controlling = False
+        return False, False
+    ack = True
+    # 固件 Z_COMMIT 已 ctrl_reset()；等复位后的状态帧恢复
+    st0 = bus._fw_state
+    seq0 = getattr(st0, "seq", None) if st0 is not None else None
+    alive = False
+    deadline = time.monotonic() + max(1.0, float(timeout))
     while time.monotonic() < deadline:
         check_stop()
         bus.poll(0)
-        for other in bus.ids:
-            if other == esc:
-                continue
-            hkp, hkd = HOLD_GAIN[other]
-            bus.send_mit(other, bus.hold_targets[other], 0.0, hkp, hkd, 0.0)
-        now = time.monotonic()
-        if now >= next_refresh:
-            # 达妙电机只对收到的帧回状态、不主动上报。0xFE 自复位恢复后
-            # 必须主动发 0xCC 刷新才能确认 alive（否则会误报 8 秒无应答）。
-            link.send(0x7FF, refresh_cmd(esc))
-            next_refresh = now + 0.1
-        if bus.t_rx.get(esc, 0.0) > t0:
-            return True, esc in bus.save_acks
-        t_next = _tick(bus, t_next)
-    return False, esc in bus.save_acks
+        st = bus._fw_state
+        if st is not None:
+            seq = getattr(st, "seq", None)
+            if seq is not None and seq != seq0:
+                alive = True
+                break
+        time.sleep(0.01)
+    if alive:
+        # 探针恢复后给电机一点回帧时间，再让上层 enable_axis 重新使能
+        time.sleep(0.05)
+        bus.poll(0)
+    else:
+        bus.controlling = False
+    return alive, ack
 
 
 # ══════════════════════════════════════════════════════════════════════════

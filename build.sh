@@ -10,5 +10,9 @@ cd "$(dirname "$0")"
 python3 -m PyInstaller --noconfirm --clean --onefile --windowed \
   --name litearm-zero \
   --hidden-import termios \
+  --hidden-import litearm \
+  --hidden-import litearm.errors \
+  --hidden-import serial \
+  --hidden-import serial.tools.list_ports \
   --exclude-module msvcrt \
   usbcan_zero_gui.py
