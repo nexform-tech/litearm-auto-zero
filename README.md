@@ -13,8 +13,8 @@ for debugging and automation only.
 Download the release archive, extract it, and start the GUI:
 
 ```bash
-tar -xzf litearm-zero-v0.1.1-linux-x86_64.tar.gz
-cd litearm-zero-v0.1.1
+tar -xzf litearm-zero-v0.1.2-linux-x86_64.tar.gz
+cd litearm-zero-v0.1.2
 ./litearm-zero --port /dev/ttyACM0
 ```
 

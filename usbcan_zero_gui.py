@@ -24,7 +24,7 @@ from PyQt5.QtCore import pyqtSignal, pyqtSlot
 
 import usbcan_zero as mod
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 
 JOG_LEAD = 0.05      # 指令目标最多领先实测，避免堵转时出力过大
 JOG_DEADMAN = 0.5    # 秒；超过这么久没收到按键心跳就停
