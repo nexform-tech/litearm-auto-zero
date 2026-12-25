@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "litearm-auto-zero"
+version = "0.1.2"
+description = "Automatic hard-stop zeroing engine for LiteArm robots."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "NexForm" }]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+# The SDK is not on PyPI; install it from GitHub for real hardware or the CLI.
+robot = ["litearm-python @ git+https://github.com/nexform-tech/litearm-python"]
+# Only the standalone PyQt GUI needs Qt; library consumers do not.
+gui = ["PyQt5"]
+
+[project.scripts]
+litearm-zero = "litearm_auto_zero.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]

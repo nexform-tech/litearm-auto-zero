@@ -1,10 +1,10 @@
 English | [简体中文](README.zh-CN.md)
 
-litearm-auto-zero is the zeroing tool for the LITEARM arm. Production-line
+litearm-auto-zero is the zeroing engine and tool for the LITEARM arm. Production-line
 operators run it after mounting the arm on its bracket to calibrate every joint
 zero, and test engineers use it to re-zero a single joint or jog the arm during
-checkout. The GUI is the default interface; the command-line entry point is kept
-for debugging and automation only.
+checkout. The GUI is the default interface; the CLI and the `litearm_auto_zero`
+Python library share the same engine.
 
 # litearm-auto-zero
 
@@ -57,7 +57,9 @@ The directory sits next to the executable; if it is not writable, the tool falls
 
 ## 4. Command line (not the default)
 
-`usbcan_zero.py` is the underlying engine. It is kept for debugging and automation; operations must use the GUI.
+`usbcan_zero.py` is the command-line entry point. The calibration engine is the
+`litearm_auto_zero` package (section 5). The CLI is kept for debugging and
+automation; operations must use the GUI.
 
 ```bash
 python3 usbcan_zero.py --port /dev/ttyACM0
@@ -73,7 +75,47 @@ Useful flags:
 | `--manual-zero 1..7` | Run the single-joint manual zeroing flow |
 | `--status` | Read and print the state of every joint, then exit |
 
-## 5. Build from source
+## 5. Python library
+
+The `litearm_auto_zero` package is the reusable engine. It runs on a
+`litearm.Arm` that the host already owns: it widens the RAM soft limits,
+streams MIT hold frames and restores the limits on close, but it never opens
+or closes the host's arm.
+
+```bash
+cd litearm-auto-zero
+python3 -m pip install -e .
+```
+
+```python
+import litearm
+from litearm_auto_zero import ZeroingSession
+
+arm = litearm.Arm().connect("/dev/ttyACM0")
+session = ZeroingSession(arm)          # optional: options=, on_event=, stop_event=
+try:
+    # Confirm the arm is supported first; this disables it if it was enabled.
+    session.open(disable_if_enabled=True)
+    results = session.auto_zero([7, 6, 5, 4, 3, 2, 1])
+    # auto_zero() leaves the arm holding. Support it, then disable:
+    session.disable()
+finally:
+    session.close()                    # restores limits; does not close arm
+arm.close()
+```
+
+- `ZeroingOptions` carries the seek speed, settle time, J4 back-off and frame
+  rate. `on_event` receives `ZeroingEvent` records (phase, axis, side, q, code).
+- Manual zeroing: `manual_begin(axis)`, `manual_set_jog(±1/0)` and
+  `manual_tick()` at 50–100 Hz, then `manual_write()` or `manual_cancel()`.
+- The engine requires firmware 1.14.2 or newer and a 7-joint arm. `open()` raises
+  `ZeroingError` subclasses such as `FirmwareTooOldError`, `ArmEnabledError` and
+  `PreflightError`; `ZeroingCancelled` unwinds a stop request. Per-axis failures are
+  returned in `results` with a status, `code` and `detail`.
+- Only the library is installed by default. The standalone GUI needs the
+  `gui` extra (`PyQt5`); real hardware needs `litearm-python` (the `robot` extra).
+
+## 6. Build from source
 
 ```bash
 cd litearm-auto-zero
@@ -82,9 +124,17 @@ cd litearm-auto-zero
 
 The script produces the single-file executable `dist/litearm-zero` with PyInstaller. If PyInstaller reports `pathlib is an obsolete backport`, remove the conda `pathlib` backport package from the build environment before running it.
 
-## 6. Safety notes
+To run the tests without hardware:
 
-- The USB-SLCAN adapter must be the only controller on the motor bus.
-- Writing a zero point is irreversible (`0xFE` then `0xAA`).
+```bash
+cd litearm-auto-zero
+PYTHONPATH=src python3 -m unittest discover -s tests
+# or: python3 -m pip install -e ".[test]" && python3 -m pytest
+```
+
+## 7. Safety notes
+
+- The STM32 firmware or another program must not control the motor bus while the tool runs. Do not run the CLI and GUI at the same time.
+- Writing a zero point is irreversible (`0xFE` then `0xAA`). Writing it briefly disables the whole arm while the firmware executes `0x0C`; support the arm and keep it fixed to the bracket first.
 - Auto-zero drives every joint into both hard stops. Clear the workspace and check for obstructions before you press `A`.
 - A latched `0xB`/`0xC` over-temperature code is cleared once only when the measured MOS and coil temperatures are both below 70 °C. A real over-temperature is rejected with a cooling message.
