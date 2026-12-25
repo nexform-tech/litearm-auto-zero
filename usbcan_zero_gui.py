@@ -220,7 +220,7 @@ class QtUi:
             if not stop_jog():
                 mod.log(f"J{exclude} 点动后失能失败，取消写零", "ERROR")
                 box["cancel"] = True
-        return not box.get("cancel", False)
+        return "cancel" if box.get("cancel", False) else "write"
 
     def finish_hold(self, bus, prompt):
         ev = threading.Event()

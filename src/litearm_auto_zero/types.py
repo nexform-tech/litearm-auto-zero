@@ -69,19 +69,29 @@ class AxisResult:
 
 def parse_axes(axis: int | None = None,
                axes: list[int] | tuple[int, ...] | str | None = None) -> list[int]:
-    """Normalize CLI-style axis selectors into a validated list."""
-    if axis and axes:
+    """Normalize CLI-style axis selectors into a validated list.
+
+    Only ``None`` (and the CLI's empty string) selects the default J7→J1 order.
+    An explicit empty sequence is rejected instead of silently meaning "all".
+    """
+    has_axis = axis is not None and axis != ""
+    has_axes = axes is not None and axes != ""
+    if has_axis and has_axes:
         raise ValueError("axis and axes are mutually exclusive")
-    if axis:
-        out = [int(axis)]
-    elif axes:
-        if isinstance(axes, str):
+    try:
+        if has_axis:
+            out = [int(axis)]
+        elif not has_axes:
+            out = list(DEFAULT_AXES)
+        elif isinstance(axes, str):
             out = [int(x) for x in axes.replace("，", ",").split(",") if x.strip()]
         else:
             out = [int(x) for x in axes]
-    else:
-        out = list(DEFAULT_AXES)
+    except (TypeError, ValueError):
+        raise ValueError(f"invalid joint number: {axes if has_axes else axis!r}") from None
+    if not out:
+        raise ValueError("joint list is empty")
     bad = [a for a in out if a not in range(1, 8)]
-    if bad or not out:
+    if bad:
         raise ValueError(f"invalid joint number: {out}")
     return out

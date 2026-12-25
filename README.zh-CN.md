@@ -104,7 +104,10 @@ arm.close()
 - `ZeroingOptions` 设置推进速度、稳定等待、J4 退让角和控制频率；`on_event`
   接收 `ZeroingEvent`（phase、axis、side、q、code）。
 - 手动标零：`manual_begin(axis)`、`manual_set_jog(±1/0)`、50–100 Hz 调用
-  `manual_tick()`，然后 `manual_write()` 或 `manual_cancel()`。
+  `manual_tick()`，然后 `manual_write()` 或 `manual_cancel()`。`manual_write()`
+  写完后保持整臂，直到宿主调用 `disable()`。旧版 `manual_zero_axis()` 是交互式
+  辅助函数：通过 `ui.wait_enter_holding()` 等待（返回 `write`、`cancel` 或
+  `eof`），写完 3 秒后自动失能整臂。
 - 引擎要求固件 1.14.2 或更高、7 轴机械臂。`open()` 会抛出 `ZeroingError` 子类
   （如 `FirmwareTooOldError`、`ArmEnabledError`、`PreflightError`）；
   `ZeroingCancelled` 表示停止请求。单轴失败由 `results` 中的 status、`code` 和

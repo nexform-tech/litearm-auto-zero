@@ -6,6 +6,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -22,6 +23,7 @@ sys.modules["litearm.errors"] = _fake_errors
 
 import litearm_auto_zero as mod  # noqa: E402
 import litearm_auto_zero.motion as motion  # noqa: E402
+import litearm_auto_zero.session as session_mod  # noqa: E402
 
 
 class SessionTests(unittest.TestCase):
@@ -121,6 +123,42 @@ class SessionTests(unittest.TestCase):
         session.close()
         self.assertFalse(arm.closed)
         self.assertAlmostEqual(arm.params.q_max[3], 0.0175, places=4)
+
+    def test_parse_axes_rejects_empty_sequence_but_keeps_cli_default(self):
+        self.assertEqual(mod.parse_axes(axes=""), list(mod.DEFAULT_AXES))
+        self.assertEqual(mod.parse_axes(), list(mod.DEFAULT_AXES))
+        for bad in ([], (), ","):
+            with self.assertRaises(ValueError):
+                mod.parse_axes(axes=bad)
+
+    def test_empty_axes_rejected_before_enabling(self):
+        arm = self._arm()
+        session = mod.ZeroingSession(arm=arm, options=self._options())
+        session.open()
+        with self.assertRaises(ValueError):
+            session.auto_zero(axes=[])
+        self.assertFalse(arm.enabled)
+        self.assertEqual(arm.motor_zero_calls, [])
+        session.close()
+
+    def test_failed_axis_does_not_reuse_previous_code(self):
+        arm = self._arm()
+        session = mod.ZeroingSession(arm=arm, options=self._options())
+
+        def fake_run(bus, axis, opts):
+            if axis == 7:
+                bus.last_axis_event = mod.ZeroingEvent(
+                    kind="axis_done", axis=7, code="ok", q=0.0)
+                return 0
+            raise RuntimeError("boom")
+
+        session.open()
+        with mock.patch.object(session_mod, "run_axis", fake_run):
+            results = session.auto_zero(axes=[7, 6])
+        self.assertEqual([r.status for r in results], ["written", "failed"])
+        self.assertEqual(results[1].code, "error")
+        self.assertEqual(results[1].detail, "boom")
+        session.close()
 
 
 if __name__ == "__main__":

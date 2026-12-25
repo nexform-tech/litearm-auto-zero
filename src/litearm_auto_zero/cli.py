@@ -78,7 +78,7 @@ class ConsoleUi:
                 if msvcrt.kbhit():
                     if msvcrt.getwch() in ("\r", "\n"):
                         print(flush=True)
-                        return True
+                        return "write"
                 t_next = tick(bus, t_next)
 
         fd = sys.stdin.fileno()
@@ -92,9 +92,9 @@ class ConsoleUi:
                 data = os.read(fd, 4096)
                 print(flush=True)
                 if not data:                    # EOF：绝不当作「已确认」
-                    return False
+                    return "eof"
                 if b"\n" in data or b"\r" in data:
-                    return True
+                    return "write"
             t_next = tick(bus, t_next)
 
 
@@ -232,7 +232,7 @@ def main() -> int:
             return 1
         for dev in ports:
             ver = probe_slcan(dev, args.serial_baud)
-            print(f"{dev}  {('CDC ' + ver) if ver else '非 STM32 CDC 设备'}",
+            print(f"{dev}  {ver if ver else '非 STM32 CDC 设备'}",
                   flush=True)
         return 0
 

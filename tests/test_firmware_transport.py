@@ -417,6 +417,28 @@ class FirmwareTransportTests(unittest.TestCase):
         finally:
             link.close()
 
+    # 17b. 手动等待结果区分取消与 EOF（GUI 取消不报 stdin 关闭）
+    def test_manual_zero_cancel_is_not_reported_as_eof(self):
+        for answer, expected in (("cancel", "已取消"), ("eof", "stdin 已关闭")):
+            link = self._open()
+            logs = []
+            bus = mod.ArmBus(link, [1, 2, 3, 4, 5, 6, 7],
+                             dict(mod.DEFAULT_MODELS), 50.0,
+                             log=lambda text, level="INFO": logs.append(text))
+            class _UI:
+                def wait_enter_holding(self, bus_, exclude, prompt):
+                    return answer
+            bus.ui = _UI()
+            try:
+                bus.poll(0)
+                bus.latch_hold()
+                self.assertTrue(bus.ensure_enabled())
+                rc = mod.manual_zero_axis(bus, 4, mod.ZeroingOptions())
+                self.assertEqual(rc, 2)
+                self.assertTrue(any(expected in t for t in logs), logs)
+            finally:
+                link.close()
+
     # 18. 关闭时某轴仍在原限位外：恢复失败只告警，不阻止 arm.close
     def test_close_restore_failure_is_nonfatal(self):
         link = self._open()

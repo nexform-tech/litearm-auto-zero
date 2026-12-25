@@ -203,6 +203,7 @@ def run_axis(bus, axis, options=None):
     if options.tau_seek is not None:
         tau = float(options.tau_seek)
 
+    bus.last_axis_event = None
     bus.log(f"===== J{axis}：挡块 [{lo:+.4f}, {hi:+.4f}]，方向 {sides}，"
             f"kp={kp:g} kd={kd:g} tau={tau:g} =====")
 
@@ -367,7 +368,9 @@ def manual_zero_axis(bus, axis, options=None):
 
     运行前提：整臂处于使能持位。全程只失能 axis，其余 6 轴持续收 MIT
     保持帧、使能持位不动。J4 可推至末端水平，其他轴按需要推到位。
-    宿主需在 bus.ui 上提供 wait_enter_holding(bus, axis, prompt)。
+    宿主需在 bus.ui 上提供 wait_enter_holding(bus, axis, prompt)，返回
+    ``"write"`` / ``"cancel"`` / ``"eof"``（``True`` 仍按写入处理）。此流程
+    写完 3 秒后自动失能整臂；非阻塞宿主应改用 ``ZeroingSession.manual_*``。
     """
     options = ZeroingOptions.from_namespace(options)
     bus.log(f"===== J{axis} 单轴手动调零（整臂保持，仅 J{axis} 失能）=====")
@@ -390,13 +393,18 @@ def manual_zero_axis(bus, axis, options=None):
         bus.log(f"没有可用的交互界面，无法等待人工推动 J{axis}；"
                 f"J{axis} 保持失能，其余轴保持。", "ERROR")
         return 2
-    if not ui.wait_enter_holding(
-            bus, axis,
-            f"请用手推动 J{axis} 关节到目标位置（J4 可推至末端水平/所需零位），"
-            f"到位后按 Enter 写入零点（0xFE+0xAA）。写入后立即回零，"
-            f"3 秒后自动失能整臂，请确认安全："):
-        bus.log(f"stdin 已关闭，无法等待人工推动 J{axis}；J{axis} 保持失能，"
-                f"其余轴保持。", "ERROR")
+    answered = ui.wait_enter_holding(
+        bus, axis,
+        f"请用手推动 J{axis} 关节到目标位置（J4 可推至末端水平/所需零位），"
+        f"到位后按 Enter 写入零点（0xFE+0xAA）。写入后立即回零，"
+        f"3 秒后自动失能整臂，请确认安全：")
+    if not (answered is True or answered == "write"):
+        if answered == "eof":
+            bus.log(f"stdin 已关闭，无法等待人工推动 J{axis}；J{axis} 保持失能，"
+                    f"其余轴保持。", "ERROR")
+        else:
+            bus.log(f"已取消 J{axis} 手动调零，未写零点；J{axis} 保持失能，"
+                    f"其余轴保持。", "WARN")
         return 2
 
     t0 = time.monotonic()

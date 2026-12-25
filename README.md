@@ -108,6 +108,10 @@ arm.close()
   rate. `on_event` receives `ZeroingEvent` records (phase, axis, side, q, code).
 - Manual zeroing: `manual_begin(axis)`, `manual_set_jog(±1/0)` and
   `manual_tick()` at 50–100 Hz, then `manual_write()` or `manual_cancel()`.
+  `manual_write()` leaves the arm holding until the host calls `disable()`.
+  The legacy `manual_zero_axis()` helper is prompt-driven (it waits through
+  `ui.wait_enter_holding()`, whose result is `write`, `cancel` or `eof`) and
+  disables the arm 3 s after writing.
 - The engine requires firmware 1.14.2 or newer and a 7-joint arm. `open()` raises
   `ZeroingError` subclasses such as `FirmwareTooOldError`, `ArmEnabledError` and
   `PreflightError`; `ZeroingCancelled` unwinds a stop request. Per-axis failures are

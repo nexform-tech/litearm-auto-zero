@@ -197,13 +197,14 @@ class ZeroingSession:
     # ── 自动标零 ──
     def auto_zero(self, axes=None, options=None):
         """Run auto zeroing for ``axes`` (default J7→J1) and leave the arm held."""
-        self._ensure_holding()
         opts = (ZeroingOptions.from_namespace(options)
                 if options is not None else self.options)
         axes_list = parse_axes(axes=axes) if axes is not None else list(DEFAULT_AXES)
+        self._ensure_holding()
         results = []
         for index, axis in enumerate(axes_list, 1):
             self._require_open()
+            self.bus.last_axis_event = None
             self.bus.emit("axis_start", phase="start", axis=axis,
                           index=index, total=len(axes_list))
             try:
@@ -213,11 +214,16 @@ class ZeroingSession:
                 raise
             except Exception as exc:            # noqa: BLE001
                 event = self.bus.last_axis_event
+                if event is None or event.axis != axis:
+                    code = "error"
+                else:
+                    code = event.code or "error"
                 results.append(AxisResult(
-                    axis, "failed", code=event.code if event else "error",
-                    detail=str(exc)))
+                    axis, "failed", code=code, detail=str(exc)))
                 break
             event = self.bus.last_axis_event
+            if event is None or event.axis != axis:
+                event = None
             code = event.code if event is not None else None
             if code == "ok":
                 status = "written"
@@ -355,7 +361,12 @@ class ZeroingSession:
         bus.check_fresh(exclude=axis)
 
     def manual_write(self):
-        """Write the released joint's current position as its new zero."""
+        """Write the released joint's current position as its new zero.
+
+        Leaves the arm holding at the new zero; the host decides when to call
+        ``disable()``. (The legacy ``manual_zero_axis`` prompt helper instead
+        auto-disables 3 s after the write.)
+        """
         self._require_open()
         if self._manual_axis is None:
             raise ZeroingError("not_manual", "call manual_begin() first")
