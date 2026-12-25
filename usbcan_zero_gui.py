@@ -22,13 +22,17 @@ import time
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import pyqtSignal, pyqtSlot
 
-import usbcan_zero as mod
+_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "src")
+if os.path.isdir(_SRC) and _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
 
-VERSION = "0.1.2"
+import litearm_auto_zero as mod  # noqa: E402
 
-JOG_LEAD = 0.05      # 指令目标最多领先实测，避免堵转时出力过大
-JOG_DEADMAN = 0.5    # 秒；超过这么久没收到按键心跳就停
-JOG_STOP_DELAY = 0.08
+VERSION = mod.__version__
+STOP = threading.Event()
+JOG_LEAD = mod.JOG_LEAD
+JOG_DEADMAN = mod.JOG_DEADMAN
+JOG_STOP_DELAY = mod.JOG_STOP_DELAY
 
 
 def _excepthook(etype, value, tb):
@@ -133,7 +137,6 @@ class QtUi:
         box = {}
         self.win.sig_manual.emit(int(exclude), ev, box)
         t_next = time.monotonic()
-        next_refresh = 0.0
         jog_active = False
         jog_target = 0.0
         jog_zero_since = None
@@ -161,7 +164,7 @@ class QtUi:
             return bus.err.get(exclude) in (0x0, 0xD)
 
         while not ev.is_set():
-            mod.check_stop()
+            bus.check_stop()
             now = time.monotonic()
             dt = min(max(now - last, 0.0), 0.05)
             last = now
@@ -211,16 +214,13 @@ class QtUi:
 
             hold_others()
             bus.check_fresh(exclude=exclude)
-            if not jog_active and now >= next_refresh:
-                bus.link.send(0x7FF, mod.refresh_cmd(exclude))
-                next_refresh = now + 0.1
-            t_next = mod._tick(bus, t_next)
+            t_next = mod.tick(bus, t_next)
 
         if jog_active:
             if not stop_jog():
                 mod.log(f"J{exclude} 点动后失能失败，取消写零", "ERROR")
                 box["cancel"] = True
-        return not box.get("cancel", False)
+        return "cancel" if box.get("cancel", False) else "write"
 
     def finish_hold(self, bus, prompt):
         ev = threading.Event()
@@ -228,14 +228,14 @@ class QtUi:
         self.win.sig_finish.emit(str(prompt), ev, box)
         t_next = time.monotonic()
         while not ev.is_set():
-            mod.check_stop()
+            bus.check_stop()
             bus.poll(0)
             for esc in bus.ids:
                 if bus.err.get(esc) == 1:
                     hkp, hkd = mod.HOLD_GAIN[esc]
                     bus.send_mit(esc, bus.hold_targets[esc], 0.0,
                                  hkp, hkd, 0.0)
-            t_next = mod._tick(bus, t_next)
+            t_next = mod.tick(bus, t_next)
         return True
 
 
@@ -253,11 +253,11 @@ class ManualWorker(threading.Thread):
         rc = 2
         try:
             rc = self._run()
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, mod.ZeroingCancelled):
             mod.log("手动标零已停止。", "WARN")
             if self.bus is not None and self.bus.controlling:
                 try:
-                    mod._disable_with_prompt(self.bus, self.opts)
+                    mod.disable_with_prompt(self.bus, yes=self.opts.yes)
                 except Exception:                # noqa: BLE001
                     pass
             rc = 130
@@ -265,7 +265,7 @@ class ManualWorker(threading.Thread):
             mod.log(f"{exc.__class__.__name__}: {exc}", "ERROR")
             if self.bus is not None and self.bus.controlling:
                 try:
-                    mod._disable_with_prompt(self.bus, self.opts)
+                    mod.disable_with_prompt(self.bus, yes=self.opts.yes)
                 except Exception:                # noqa: BLE001
                     pass
             rc = 2
@@ -279,13 +279,14 @@ class ManualWorker(threading.Thread):
 
     def _run(self):
         o = self.opts
-        link = mod.SlcanLink(self.port, o.bitrate, o.serial_baud)
+        link = mod.FirmwareLink(port=self.port, log=mod.log)
         link.open()
         self.link = link
-        mod.log(f"已打开 {self.port}（{o.bitrate}）", "OK")
+        mod.log(f"已打开 {self.port}", "OK")
         ids = [1, 2, 3, 4, 5, 6, 7]
         models = dict(mod.DEFAULT_MODELS)
-        bus = mod.ArmBus(link, ids, models, o.hz)
+        bus = mod.ArmBus(link, ids, models, o.hz, stop_event=STOP,
+                         ui=getattr(self.win, "ui", None), log=mod.log)
         self.bus = bus
         states = mod.read_states(link, ids, models, o.timeout, retries=4)
         mod.print_states(states, ids, models)
@@ -322,7 +323,7 @@ class ManualWorker(threading.Thread):
             raise RuntimeError("整臂使能未确认（7 轴 err 未全为 1）")
 
         rc = mod.manual_zero_axis(bus, self.axis, o)
-        mod._finish_hold(bus, o)
+        mod.finish_hold(bus, yes=o.yes)
         return rc
 
 
@@ -343,7 +344,7 @@ class HomeWorker(threading.Thread):
         rc = 2
         try:
             rc = self._run()
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, mod.ZeroingCancelled):
             mod.log("已停止。", "WARN")
             if self.bus is not None and self.bus.controlling:
                 if getattr(self.win, "_user_disabled", False):
@@ -354,7 +355,7 @@ class HomeWorker(threading.Thread):
                         pass
                 else:
                     try:
-                        mod._disable_with_prompt(self.bus, self.opts)
+                        mod.disable_with_prompt(self.bus, yes=self.opts.yes)
                     except Exception:            # noqa: BLE001
                         pass
             rc = 130
@@ -369,7 +370,7 @@ class HomeWorker(threading.Thread):
                         pass
                 else:
                     try:
-                        mod._disable_with_prompt(self.bus, self.opts)
+                        mod.disable_with_prompt(self.bus, yes=self.opts.yes)
                     except Exception:            # noqa: BLE001
                         pass
             rc = 2
@@ -383,13 +384,14 @@ class HomeWorker(threading.Thread):
 
     def _run(self):
         o = self.opts
-        link = mod.SlcanLink(self.port, o.bitrate, o.serial_baud)
+        link = mod.FirmwareLink(port=self.port, log=mod.log)
         link.open()
         self.link = link
-        mod.log(f"已打开 {self.port}（{o.bitrate}）", "OK")
+        mod.log(f"已打开 {self.port}", "OK")
         ids = [1, 2, 3, 4, 5, 6, 7]
         models = dict(mod.DEFAULT_MODELS)
-        bus = mod.ArmBus(link, ids, models, o.hz)
+        bus = mod.ArmBus(link, ids, models, o.hz, stop_event=STOP,
+                         ui=getattr(self.win, "ui", None), log=mod.log)
         self.bus = bus
         states = mod.read_states(link, ids, models, o.timeout, retries=4)
         mod.print_states(states, ids, models)
@@ -448,7 +450,7 @@ class HomeWorker(threading.Thread):
         t_prev = time.monotonic()
         jog_speed = float(o.v_seek)
         while True:
-            mod.check_stop()
+            bus.check_stop()
             if self.win.home_disable:
                 self.win.home_disable = False
                 bus.disable_all()
@@ -547,7 +549,7 @@ class HomeWorker(threading.Thread):
             for esc in ids:
                 kp, kd = mod.HOLD_GAIN[esc]
                 bus.send_mit(esc, home_targets[esc], 0.0, kp, kd, 0.0)
-            t_next = mod._tick(bus, t_next)
+            t_next = mod.tick(bus, t_next)
 
 
     def _check_range(self, bus, ids):
@@ -594,10 +596,12 @@ class HomeWorker(threading.Thread):
                     results[axis] = rc
                     if rc == 2:
                         break
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, mod.ZeroingCancelled):
                 raise
             except Exception as exc:        # noqa: BLE001
                 mod.log(f"自动标零异常：{exc}", "ERROR")
+                if bus.controlling:
+                    mod.disable_with_prompt(bus, yes=self.opts.yes)
             home_targets = {esc: bus.q.get(esc, 0.0) for esc in ids}
             for esc in ids:
                 bus.hold_targets[esc] = home_targets[esc]
@@ -614,7 +618,7 @@ class HomeWorker(threading.Thread):
         targets = {esc: bus.q.get(esc, 0.0) for esc in ids}
         t_prev = time.monotonic()
         while True:
-            mod.check_stop()
+            bus.check_stop()
             now = time.monotonic()
             dt = min(max(now - t_prev, 0.0), 0.05)
             t_prev = now
@@ -632,7 +636,7 @@ class HomeWorker(threading.Thread):
                 bus.send_mit(esc, targets[esc], 0.0, kp, kd, 0.0)
             if done:
                 return t_next
-            t_next = mod._tick(bus, t_next)
+            t_next = mod.tick(bus, t_next)
 
     def _write_zero_home(self, bus, axis, home_targets, ids):
         for esc in ids:
@@ -718,8 +722,7 @@ class MainWindow(QtWidgets.QMainWindow):
         sys.stderr = self._tee
 
         self.ui = QtUi(self)
-        mod.UI = self.ui
-        mod.STOP.clear()
+        STOP.clear()
 
         self._build_ui()
         print(f"===== {time.strftime('%Y-%m-%d %H:%M:%S')} "
@@ -946,7 +949,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._show(str(exc))
             return
         opts = self._opts()
-        mod.STOP.clear()
+        STOP.clear()
         self.home_axis = None
         self.home_write = None
         self.home_auto = False
@@ -972,7 +975,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._show("请选择/输入 SLCAN 串口。")
             return
         opts = self._opts(manual_zero=axis)
-        mod.STOP.clear()
+        STOP.clear()
         self._show(f"J{axis} 手动标零启动…")
         mod.log("=" * 60)
         mod.log(f"手动：串口 {port}，J{axis}")
@@ -995,7 +998,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._show(str(exc))
             return
         opts = self._opts()
-        mod.STOP.clear()
+        STOP.clear()
         self.home_axis = None
         self.home_write = None
         self.home_auto = False
@@ -1025,7 +1028,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._show(str(exc))
             return
         opts = self._opts()
-        mod.STOP.clear()
+        STOP.clear()
         self.home_axis = None
         self.home_write = None
         self.home_auto = False
@@ -1079,7 +1082,7 @@ class MainWindow(QtWidgets.QMainWindow):
             mod.log("失能整臂…", "WARN")
             self._show("失能中…")
             if self.auto_busy:
-                mod.STOP.set()      # 自动标零中：先中断，再一次性失能
+                STOP.set()      # 自动标零中：先中断，再一次性失能
             else:
                 self.home_disable = True
             return
@@ -1203,7 +1206,7 @@ class MainWindow(QtWidgets.QMainWindow):
                        f"按 [E] 使能，[A] 自动，[1]-[7] 手动，[Q] 退出。",
                        color)
         self._user_disabled = False
-        mod.STOP.clear()
+        STOP.clear()
         self._set_controls_enabled(True)
         self._update_action_buttons()
         self.setFocus()
@@ -1516,7 +1519,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._box["text"] = ""
             self._ev.set()
         if self.worker is not None and self.worker.is_alive():
-            mod.STOP.set()
+            STOP.set()
             self.worker.join(2.0)
             if self.worker.is_alive():
                 self.lbl_status.setText("仍在停止中，请稍后再关窗口")

@@ -9,6 +9,8 @@ cd "$(dirname "$0")"
 
 python3 -m PyInstaller --noconfirm --clean --onefile --windowed \
   --name litearm-zero \
+  --paths src \
+  --collect-submodules litearm_auto_zero \
   --hidden-import termios \
   --hidden-import litearm \
   --hidden-import litearm.errors \

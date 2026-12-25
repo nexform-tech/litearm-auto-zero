@@ -1,7 +1,6 @@
-"""底层固件适配（usbcan_zero）离线回归测试。"""
+"""底层固件适配（litearm_auto_zero）离线回归测试。"""
 from __future__ import annotations
 
-import argparse
 import math
 import sys
 import time
@@ -10,8 +9,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -21,7 +21,8 @@ _fake_mod, _fake_errors = fake_litearm.make_fake_module()
 sys.modules["litearm"] = _fake_mod
 sys.modules["litearm.errors"] = _fake_errors
 
-import usbcan_zero as mod  # noqa: E402
+import litearm_auto_zero as mod  # noqa: E402
+import litearm_auto_zero.motion as motion  # noqa: E402
 
 
 def wait_until(pred, timeout=2.0, step=0.005):
@@ -37,19 +38,18 @@ class FirmwareTransportTests(unittest.TestCase):
     def setUp(self):
         fake_litearm.FakeArm.instances.clear()
         self._orig = {
-            "STALL_TIME": mod.STALL_TIME,
-            "SEEK_LEAD": mod.SEEK_LEAD,
-            "MOVE_EPS": mod.MOVE_EPS,
-            "STALL_TIME": mod.STALL_TIME,
+            "STALL_TIME": motion.STALL_TIME,
+            "SEEK_LEAD": motion.SEEK_LEAD,
+            "MOVE_EPS": motion.MOVE_EPS,
         }
 
     def tearDown(self):
-        mod.STALL_TIME = self._orig["STALL_TIME"]
-        mod.SEEK_LEAD = self._orig["SEEK_LEAD"]
-        mod.MOVE_EPS = self._orig["MOVE_EPS"]
+        motion.STALL_TIME = self._orig["STALL_TIME"]
+        motion.SEEK_LEAD = self._orig["SEEK_LEAD"]
+        motion.MOVE_EPS = self._orig["MOVE_EPS"]
 
     def _open(self):
-        link = mod.SlcanLink("fake", "S8", 115200)
+        link = mod.FirmwareLink("fake")
         link.open()
         return link
 
@@ -86,7 +86,7 @@ class FirmwareTransportTests(unittest.TestCase):
 
         fake_litearm.FakeArm.__init__ = patched_init
         try:
-            link = mod.SlcanLink("fake", "S8", 115200)
+            link = mod.FirmwareLink("fake")
             with self.assertRaises(RuntimeError):
                 link.open()
             self.assertTrue(link.closed)
@@ -201,28 +201,39 @@ class FirmwareTransportTests(unittest.TestCase):
         finally:
             link.close()
 
-    # 7. 原始 CAN 帧不再允许发送（刷新调用保留 no-op）
-    def test_raw_can_send_rejected_except_refresh(self):
-        link = self._open()
-        try:
-            link.send(0x7FF, mod.refresh_cmd(3))
-            with self.assertRaises(RuntimeError):
-                link.send(1, b"\xff" * 7 + bytes([0xFE]))
-            with self.assertRaises(RuntimeError):
-                link.send(0x7FF, mod.save_cmd(1))
-            with self.assertRaises(RuntimeError):
-                mod.control_cmd(link, 1, mod.CMD_SET_ZERO)
-        finally:
-            link.close()
+    # 7. 注入已有 arm：打开/关闭不拥有连接，关闭后 arm 仍可用
+    def test_injected_arm_is_not_closed(self):
+        arm = fake_litearm.FakeArm()
+        arm.connect()
+        link = mod.FirmwareLink(arm=arm)
+        link.open()
+        self.assertEqual(link.version, "Litearm1.14.3-7J")
+        self.assertFalse(arm.closed)
+        link.close()
+        self.assertFalse(arm.closed)
+        self.assertAlmostEqual(arm.params.q_max[3], 0.0175, places=4)
+        self.assertEqual(arm.save_params_calls, 0)
+
+    # 7b. 注入 arm 的固件版本过低：放宽限位前失败，且不关闭 arm
+    def test_injected_arm_rejects_old_firmware(self):
+        arm = fake_litearm.FakeArm()
+        arm.firmware = "Litearm1.14.1-7J"
+        arm.fw_version = (1, 14, 1)
+        arm.connect()
+        link = mod.FirmwareLink(arm=arm)
+        with self.assertRaises(mod.FirmwareTooOldError):
+            link.open()
+        self.assertFalse(arm.closed)
+        self.assertEqual(arm.params.set_calls, [])
 
     # 8. 端到端 run_axis（J7）：seek→q_zero→0x0C→re-enable→q≈0
     def test_run_axis_end_to_end(self):
-        mod.STALL_TIME = 0.05
-        mod.SEEK_LEAD = 0.12
-        mod.MOVE_EPS = 0.002
+        motion.STALL_TIME = 0.05
+        motion.SEEK_LEAD = 0.12
+        motion.MOVE_EPS = 0.002
         link = self._open()
         bus = self._make_bus(link, hz=100.0)
-        args = argparse.Namespace(
+        args = mod.ZeroingOptions(
             v_seek=20.0, settle_s=0.0, seek_only=False,
             seek_kp=None, tau_seek=None, backoff_deg=5.0)
         try:
@@ -300,8 +311,8 @@ class FirmwareTransportTests(unittest.TestCase):
             arm = link.arm
             arm._state.mode_name = "EMERGENCY"
             bus.poll(0)
-            mod.control_cmd(link, 1, mod.CMD_CLEAR_ERR)
-            self.assertEqual(arm.reset_calls, 1)
+            mod.clear_faults(bus, [1], retries=1)
+            self.assertGreaterEqual(arm.reset_calls, 1)
             self.assertEqual(arm.clear_calls, 0)
         finally:
             link.close()
@@ -315,8 +326,7 @@ class FirmwareTransportTests(unittest.TestCase):
             arm.enable()
             arm._state.enabled = True
             bus.poll(0)
-            args = argparse.Namespace(yes=True, takeover=False)
-            ok, changed = mod.handle_enabled_axes(bus, args)
+            ok, changed = mod.handle_enabled_axes(bus, yes=True)
             self.assertTrue(ok)
             self.assertTrue(changed)
             self.assertFalse(arm.enabled)
@@ -347,10 +357,10 @@ class FirmwareTransportTests(unittest.TestCase):
 
     # 15. 多轴自动标零：J7 后 J6，第二次写零前其他轴 hold_targets 不被破坏
     def test_run_axis_two_axes(self):
-        mod.STALL_TIME = 0.04
+        motion.STALL_TIME = 0.04
         link = self._open()
         bus = self._make_bus(link, hz=100.0)
-        args = argparse.Namespace(
+        args = mod.ZeroingOptions(
             v_seek=25.0, settle_s=0.0, seek_only=False,
             seek_kp=None, tau_seek=None, backoff_deg=5.0)
         try:
@@ -387,13 +397,12 @@ class FirmwareTransportTests(unittest.TestCase):
     def test_manual_zero_axis_flow(self):
         link = self._open()
         bus = self._make_bus(link)
-        old_ui = mod.UI
         class _UI:
             def wait_enter_holding(self, bus_, exclude, prompt):
                 bus_.poll(0)
                 return True
-        mod.UI = _UI()
-        args = argparse.Namespace(yes=True, takeover=False)
+        bus.ui = _UI()
+        args = mod.ZeroingOptions()
         try:
             bus.poll(0)
             bus.latch_hold()
@@ -406,8 +415,29 @@ class FirmwareTransportTests(unittest.TestCase):
             self.assertFalse(bus.controlling)
             self.assertAlmostEqual(arm._state.joints[3].q, 0.0)
         finally:
-            mod.UI = old_ui
             link.close()
+
+    # 17b. 手动等待结果区分取消与 EOF（GUI 取消不报 stdin 关闭）
+    def test_manual_zero_cancel_is_not_reported_as_eof(self):
+        for answer, expected in (("cancel", "已取消"), ("eof", "stdin 已关闭")):
+            link = self._open()
+            logs = []
+            bus = mod.ArmBus(link, [1, 2, 3, 4, 5, 6, 7],
+                             dict(mod.DEFAULT_MODELS), 50.0,
+                             log=lambda text, level="INFO": logs.append(text))
+            class _UI:
+                def wait_enter_holding(self, bus_, exclude, prompt):
+                    return answer
+            bus.ui = _UI()
+            try:
+                bus.poll(0)
+                bus.latch_hold()
+                self.assertTrue(bus.ensure_enabled())
+                rc = mod.manual_zero_axis(bus, 4, mod.ZeroingOptions())
+                self.assertEqual(rc, 2)
+                self.assertTrue(any(expected in t for t in logs), logs)
+            finally:
+                link.close()
 
     # 18. 关闭时某轴仍在原限位外：恢复失败只告警，不阻止 arm.close
     def test_close_restore_failure_is_nonfatal(self):
