@@ -17,6 +17,9 @@ from .constants import (
 )
 from .errors import FirmwareTooOldError
 
+#: 恢复软限位后回读确认的容差（rad）；原值与回读相差超过它就不算恢复成功。
+RESTORE_TOL = 1e-3
+
 
 def _import_litearm():
     import litearm
@@ -181,8 +184,13 @@ class FirmwareLink:
             p = _msg_value(params.get_joint_param(idx))
             if p is None:
                 raise RuntimeError(f"读取 J{idx + 1} 软限位失败")
+            if idx in self._widened:
+                # 上一轮恢复未确认的轴：保留最初的原值，不能把放宽后的 ±1e6 当原限位
+                continue
             self._orig_limits[idx] = (float(p.q_min), float(p.q_max))
         for idx in range(7):
+            # 先纳入回滚范围：写入成功但回读失败/抛错时，异常路径仍要恢复这一轴
+            self._widened.add(idx)
             params.set_joint_limits(idx, -1e6, 1e6)
             p = _msg_value(params.get_joint_param(idx))
             if p is None:
@@ -191,27 +199,45 @@ class FirmwareLink:
                 raise RuntimeError(
                     f"J{idx + 1} 固件 0x23 放宽未生效（读回 [{p.q_min:.3f}, {p.q_max:.3f}]）："
                     f"固件需支持 0x23 放宽软限位（≥Litearm1.14.2）")
-            self._widened.add(idx)
 
-    def _restore_limits(self):
+    def _restore_limits(self) -> list[int]:
+        """逐轴恢复并回读确认；失败轴保留原值和待恢复记录，返回未确认的 1 基关节号。"""
         if self.arm is None or not self._widened:
-            return
+            return []
+        params = self.arm.params
         for idx in sorted(self._widened):
-            lo, hi = self._orig_limits.get(idx, (None, None))
-            if lo is None:
+            orig = self._orig_limits.get(idx)
+            if orig is None:
+                self.log(
+                    f"J{idx + 1} 缺少固件软限位原值记录，无法恢复；请断电重启", "WARN")
                 continue
+            lo, hi = orig
             try:
-                self.arm.params.set_joint_limits(idx, lo, hi)
+                params.set_joint_limits(idx, lo, hi)
+                p = _msg_value(params.get_joint_param(idx))
+                if p is None:
+                    raise RuntimeError(f"回读 J{idx + 1} 恢复后的软限位失败")
+                if (abs(float(p.q_min) - lo) > RESTORE_TOL
+                        or abs(float(p.q_max) - hi) > RESTORE_TOL):
+                    raise RuntimeError(
+                        f"读回 [{p.q_min:.4f}, {p.q_max:.4f}] 与原值不一致")
             except Exception as exc:
                 self.log(
                     f"J{idx + 1} 固件软限位恢复失败（原值 [{lo:.4f}, {hi:.4f}]）："
                     f"{_fmt_exc(exc)}；固件 RAM 仍为放宽值（未调 0x25 未落 Flash），"
                     f"请把该轴移回原限位内后重连恢复，或断电重启", "WARN")
-        self._widened.clear()
+                continue
+            self._widened.discard(idx)
+            self._orig_limits.pop(idx, None)
+        return sorted(idx + 1 for idx in self._widened)
 
-    def restore_limits(self):
-        """Public alias for restoring the RAM soft limits (never saved to flash)."""
-        self._restore_limits()
+    def restore_limits(self) -> list[int]:
+        """恢复 RAM 软限位（不落 Flash）；返回仍未确认恢复的 1 基关节号。"""
+        return self._restore_limits()
+
+    def pending_restore(self) -> list[int]:
+        """仍未确认恢复的 RAM 软限位对应的 1 基关节号。"""
+        return sorted(idx + 1 for idx in self._widened)
 
     def close(self):
         for bus in list(self._buses):
