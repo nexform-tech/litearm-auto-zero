@@ -509,7 +509,7 @@ class FirmwareTransportTests(unittest.TestCase):
         self.assertEqual(link.pending_restore(), [2])
         self.assertEqual(link._orig_limits[1], orig)
         self.assertLess(arm.params.q_min[1], orig[0] - 1.0)  # still widened
-        self.assertTrue(any("J2" in t and "恢复失败" in t for t, _ in logs), logs)
+        self.assertTrue(any("J2" in t and "恢复未确认" in t for t, _ in logs), logs)
 
         # 恢复写入成功但回读仍是放宽值 → 不算恢复成功
         fail["on"] = False
@@ -585,6 +585,82 @@ class FirmwareTransportTests(unittest.TestCase):
             self.assertEqual(arm.save_params_calls, 0)
         finally:
             fake_litearm.FakeArm.__init__ = orig_init
+
+    # 23. 旧连接恢复未确认时再 open()：不连接新设备，也不把旧原值写给新设备
+    def test_reopen_after_unconfirmed_restore_refuses_new_device(self):
+        link = mod.FirmwareLink("fake")
+        link.open()
+        arm = link.arm
+        real_set = arm.params.set_joint_limits
+
+        def flaky_set(idx, q_min, q_max):
+            if idx == 1 and q_min > -100.0:
+                raise IOError("serial write failed")
+            return real_set(idx, q_min, q_max)
+
+        arm.params.set_joint_limits = flaky_set
+        link.close()
+        self.assertTrue(arm.closed)
+        self.assertEqual(link.pending_restore(), [2])
+        calls = len(arm.params.set_calls)
+        self.assertEqual(link.restore_limits(), [2])
+        self.assertEqual(len(arm.params.set_calls), calls)
+        n = len(fake_litearm.FakeArm.instances)
+        with self.assertRaises(mod.ZeroingError) as info:
+            link.open()
+        self.assertEqual(info.exception.code, "limits_restore_unconfirmed")
+        self.assertEqual(len(fake_litearm.FakeArm.instances), n)
+        self.assertEqual(link.pending_restore(), [2])
+
+    # 24. 错轴/非有限值回读：原值无效在放宽前退出，恢复回读无效保留待恢复记录
+    def test_invalid_limits_readback_is_rejected(self):
+        arm = fake_litearm.FakeArm()
+        arm.connect()
+        real_get = arm.params.get_joint_param
+
+        def shifted_get(idx, timeout=1.0):
+            return real_get(0, timeout) if idx == 1 else real_get(idx, timeout)
+
+        arm.params.get_joint_param = shifted_get
+        link = mod.FirmwareLink(arm=arm)
+        with self.assertRaises(RuntimeError):
+            link.open()
+        self.assertEqual(arm.params.set_calls, [])
+        self.assertEqual(link.pending_restore(), [])
+
+        arm2 = fake_litearm.FakeArm()
+        arm2.connect()
+        real_get2 = arm2.params.get_joint_param
+
+        def nan_get(idx, timeout=1.0):
+            msg = real_get2(idx, timeout)
+            if idx == 1:
+                msg.value.q_min = float("nan")
+            return msg
+
+        arm2.params.get_joint_param = nan_get
+        link2 = mod.FirmwareLink(arm=arm2)
+        with self.assertRaises(RuntimeError):
+            link2.open()
+        self.assertEqual(arm2.params.set_calls, [])
+
+        arm3 = fake_litearm.FakeArm()
+        arm3.connect()
+        link3 = mod.FirmwareLink(arm=arm3)
+        link3.open()
+        real_get3 = arm3.params.get_joint_param
+
+        def nan_restore_get(idx, timeout=1.0):
+            msg = real_get3(idx, timeout)
+            if idx == 1:
+                msg.value.q_min = float("nan")
+            return msg
+
+        arm3.params.get_joint_param = nan_restore_get
+        self.assertEqual(link3.restore_limits(), [2])
+        self.assertEqual(link3.pending_restore(), [2])
+        self.assertAlmostEqual(link3._orig_limits[1][0], -1.745, places=3)
+        self.assertAlmostEqual(link3._orig_limits[1][1], 1.745, places=3)
 
 
 if __name__ == "__main__":
